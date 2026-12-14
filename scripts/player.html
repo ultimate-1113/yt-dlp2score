@@ -1,0 +1,89 @@
+<!doctype html><html lang="ja"><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>演奏と楽譜</title><style>
+:root{color-scheme:dark;--a:#76e8cd}*{box-sizing:border-box}body{max-width:1020px;margin:auto;padding:4vh 4vw 60px;background:#0b1824;color:#eef5f9;font:16px/1.65 system-ui,sans-serif}
+small,h2{font-size:13px;letter-spacing:.1em;color:var(--a)}h1{font-size:clamp(24px,4vw,36px);margin:4px 0 24px;line-height:1.25}
+section{padding:18px;background:#142839;border:1px solid #2e4353;border-radius:16px;margin:14px 0}
+video{background:#0b1824;width:100%;max-height:65vh;border-radius:10px;display:block;aspect-ratio:16/9}
+audio{width:100%;margin:18px auto} [hidden]{display:none!important}
+select,button,a{font:inherit;border-radius:9px;border:1px solid #3b576b;background:#1b3548;color:white;padding:8px 12px;text-decoration:none;cursor:pointer;max-width:100%}
+button:hover,a:hover{background:#235469}button#go{background:var(--a);color:#102b32;font-weight:bold}
+div{display:flex;gap:9px;flex-wrap:wrap;align-items:center}label{display:grid;font-size:13px;color:#bbd1dc;gap:5px;flex:1;min-width:110px}select{font-size:16px}input{width:100%;accent-color:var(--a);margin:15px 0}
+output{font-variant-numeric:tabular-nums;margin-left:auto;color:#d7eef6}p{font-size:14px;color:#b5cdda}
+</style>
+<small>PLAY ALONG</small><h1 id="title"></h1>
+<section><div><label>周回<select id="mode"></select></label><label>パート<select id="part"></select></label><label>メディア<select id="which"></select></label><label>再生速度<select id="rate"></select></label></div></section>
+<section><video id="film" playsinline preload="metadata"></video><audio id="sound" preload="metadata"></audio>
+<input aria-label="再生位置" id="seek" step="0.001" type="range" min="0" max="1" value="0">
+<div><button id="go">再生</button><button id="again">冒頭</button><button id="next">次の音</button><button id="fs">全画面</button><output id="time"></output></div>
+<p id="msg" role="status">練習音声と動画には予備拍があります。単独では丸1拍の休みだけにクリックが入ります。</p></section>
+<section><h2>ダウンロード</h2><div id="links"></div></section>
+<section id="long" hidden><h2>指定時間の合奏動画</h2><div id="fixed"></div></section>
+<script>
+'use strict'
+const cfg=/*DATA*/, $=id=>document.getElementById(id)
+function option(id,value,text){$(id).add(new Option(text,value))}
+$('title').textContent=cfg.title
+cfg.laps.forEach(x=>option('mode',x,x+'周'))
+Object.entries(cfg.labels).forEach(([k,label])=>option('part',k,label))
+;[.5,.75,1,1.25,1.5,1.75,2].forEach(x=>option('rate',x,x+'×'))
+$('rate').value=1
+let el=$('sound'),wanted=null,wasBase=0,drag=false,cycle=0,now=[],total=0
+const pos=()=>wanted??el.currentTime??0
+function clock(t){let n=Math.floor(Math.max(0,t)*100);return Math.floor(n/6000)+':'+String(Math.floor(n/100)%60).padStart(2,'0')+'.'+String(n%100).padStart(2,'0')}
+function display(){
+ const p=drag?Number($('seek').value):pos()
+ if(!drag)$('seek').value=p
+ $('time').value=clock(p)+' / '+clock(total)
+ $('go').textContent=el.paused?'再生':'停止'
+}
+function jump(t){
+ wanted=Math.min(Math.max(0,t),Math.max(total-.002,0))
+ if(el.readyState>=1){
+    const target=wanted
+    try{el.currentTime=target;if(!el.seeking&&Math.abs(el.currentTime-target)<.03)wanted=null}catch{}
+ }
+ display()
+}
+function link(url,text,parent='links'){const a=document.createElement('a');a.href=url;a.textContent=text;a.download=url.split('/').pop();$(parent).append(a)}
+function select(reset=false){
+ const active=(!el.paused&&!el.ended), at=pos()-wasBase, id=++cycle
+ el.pause()
+ const k=$('part').value, laps=+$('mode').value, meta=cfg.passes[laps], previous=$('which').value
+ const files=meta.files[k]
+ $('which').replaceChildren()
+ for(const [key,label] of [['movie','演奏動画'],['audio','演奏音声'],['practice','練習音声']])if(files[key])option('which',key,label)
+ if(files[previous])$('which').value=previous
+ const media=$('which').value, vid=media==='movie', practice=media!=='audio'
+ el=vid?$('film'):$('sound')
+ $('film').hidden=!vid;$('sound').hidden=vid;$('sound').controls=false;$('fs').hidden=!vid
+ wasBase=practice?cfg.count:cfg.clean
+ total=wasBase+cfg.body*laps+cfg.tail
+ $('seek').max=total
+ now=meta.notes[k].map(t=>t+wasBase)
+ const keep=(at>=laps*cfg.body+cfg.tail&&laps===1)?at%cfg.body:at
+ wanted=reset?0:Math.min(total-.005,Math.max(0,keep+wasBase))
+ el.onloadedmetadata=()=>{if(id!==cycle)return;el.playbackRate=+$('rate').value;if(wanted!==null)jump(wanted);if(active)el.play().catch(()=>{})}
+ el.onseeked=()=>{if(id!==cycle)return;if(wanted!==null&&Math.abs(el.currentTime-wanted)<.12)wanted=null;display()}
+ for(const name of ['ontimeupdate','onplay','onpause','onended'])el[name]=()=>{if(id===cycle)display()}
+ el.onerror=()=>{if(id===cycle)$('msg').textContent='メディアを開けません。ZIPをフォルダーごと展開し、下のダウンロードもお試しください。'}
+ el.src=files[media];el.load()
+ $('links').replaceChildren()
+ for(const key of ['movie','audio','practice','pdf','xml','mid'])if(files[key])link(files[key],({movie:'MP4',audio:'音声 FLAC',practice:'練習 FLAC',pdf:'楽譜 PDF',xml:'MusicXML',mid:'MIDI'})[key])
+ link('credits.txt','音源表記')
+ display()
+}
+$('part').onchange=$('mode').onchange=$('which').onchange=()=>select(false)
+$('seek').oninput=()=>{drag=true;display()}
+$('seek').onchange=()=>{drag=false;jump(+$('seek').value)}
+$('rate').onchange=()=>el.playbackRate=+$('rate').value
+$('go').onclick=()=>{if(!el.paused)el.pause();else el.play().catch(()=>{$('msg').textContent='再生できませんでした。ファイルの展開先を確認してください。'})}
+$('again').onclick=()=>jump(0)
+$('next').onclick=()=>{const t=now.find(t=>t>pos()+.025);if(t===undefined){$('msg').textContent='この先に発音はありません。';return}jump(t)}
+$('fs').onclick=()=>{el.controls=true;if(el.requestFullscreen)el.requestFullscreen();else if(el.webkitEnterFullscreen)el.webkitEnterFullscreen()}
+document.addEventListener('fullscreenchange',()=>{if(!document.fullscreenElement)$('film').controls=false})
+if(cfg.timed?.length){
+ $('long').hidden=false
+ cfg.timed.forEach(([url,seconds])=>link(url,seconds%60===0?(seconds/60)+'分 MP4':seconds+'秒 MP4','fixed'))
+}
+select(true)
+</script></html>

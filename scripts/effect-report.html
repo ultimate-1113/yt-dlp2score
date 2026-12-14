@@ -1,0 +1,188 @@
+<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>音の変化と残響</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f5f8;color:#182f40;font:15px/1.65 "Noto Sans JP","Hiragino Sans",system-ui,sans-serif;font-variant-numeric:tabular-nums}
+header{background:#102738;color:white;padding:30px max(5vw,calc((100vw - 1120px)/2)) 25px}
+header small{font-size:12px;color:#79d9c9;letter-spacing:.15em;font-weight:700}h1{font-size:clamp(24px,3vw,37px);line-height:1.3;margin:8px 0 4px}
+header p{color:#c1d2de;margin:6px 0 0}main{width:min(1120px,92%);margin:22px auto 64px}
+section{border:1px solid #dae2e9;border-radius:14px;background:white;padding:22px;margin:0 0 18px}h2{font-size:19px;margin:0 0 10px}h3{margin:16px 0 8px;font-size:15px}
+p{margin:10px 0}p.note{font-size:13px;color:#485f70}button,select{border:1px solid #bed1da;background:white;color:#193b50;border-radius:8px;padding:7px 13px;cursor:pointer;font:inherit}
+button:hover,button.on{background:#154760;color:white;border-color:#154760}button:disabled{opacity:.4}
+.row{display:flex;gap:9px;flex-wrap:wrap;align-items:center}.fill{flex:1}.nav{display:flex;flex-wrap:wrap;gap:4px;margin:12px 0}.nav button{padding:4px;width:39px;font-size:13px;border-radius:6px}
+.legend{display:inline-flex;align-items:center;gap:6px;font-size:13px}.legend::before{content:'';width:19px;height:3px;background:#007f78}.legend.b::before{background:#a54822}
+canvas{display:block;width:100%;height:256px;touch-action:pan-y;cursor:crosshair}
+#cursor{background:#edf6f7;color:#12535c;display:block;min-height:36px;line-height:1.6;padding:9px 13px;border-radius:8px;font-size:14px}
+#details{scroll-margin-top:16px}table{border-collapse:collapse;width:100%;font-size:14px;white-space:nowrap}th,td{border-bottom:1px solid #e3ebee;padding:7px 10px;text-align:right}
+th{font-size:13px;font-weight:600;color:#536a79;background:#f3f6f9}th:first-child,td:first-child{text-align:left}.scroll{overflow-x:auto}
+section.grid{display:grid;grid-template-columns:1fr 1fr;gap:24px}.grid>div{min-width:0}
+#evidence ul{padding-left:19px}#evidence li{margin-bottom:6px}.m{color:#00736b;font-weight:600}
+.jump{padding:4px 11px;color:#075d61;background:#edf7f6;border:1px solid #b5d8d7;border-radius:6px;font-weight:650}
+button:focus-visible,select:focus-visible{outline:3px solid #bb6820;outline-offset:3px}
+#diff[hidden],#showAll[hidden]{display:none}#diff th:last-child,#diff td:last-child{text-align:left}
+details summary{cursor:pointer;font-weight:650}ol{padding-left:20px}strong{color:#095f61}#curve{height:202px}
+@media(max-width:780px){section{padding:14px}section.grid{grid-template-columns:1fr;gap:8px}table{font-size:13px}th,td{padding:6px}canvas{height:215px}}
+</style>
+<header><small>音響分析　/　小節ごとの変化</small><h1 id="name"></h1><p id="summary"></p></header>
+<main>
+<section>
+<div class="row"><h2 class="fill">1周の推移</h2><label>表示　<select id="metric"></select></label><span class="legend">原音</span><span id="comp" class="legend b">再演</span></div>
+<p class="note">グラフを選ぶと対象の小節に移動します。音源は含まれていません。時刻は1周目の先頭からの位置です。</p>
+<canvas id="graph" aria-label="全小節の音の変化"></canvas>
+<div class="nav" id="bars"></div></section>
+<section id="diff" hidden><h2>原音と差が続く区間</h2>
+<p class="note">小節番号でグラフを切り替えます。差は再演から原音を引いた値です。区間内で差が最大の小節を開きます。</p>
+<div class="scroll" id="diffTable"></div><p class="note" id="diffHint"></p>
+</section>
+<section id="details"><div class="row"><h2 class="fill" id="bar"></h2><button id="prev">前の小節</button><button id="next">次の小節</button></div><p id="stamps"></p>
+<canvas id="curve" aria-label="選択した小節内の推移"></canvas>
+<output id="cursor"></output><p class="note" id="explain"></p></section>
+<section class="grid"><div><h2>小節の測定値</h2><div class="scroll" id="values"></div><p class="note" id="alignment"></p></div>
+<div><h2>発音と照合する候補</h2><div id="evidence"></div></div></section>
+<section><div class="row"><h2 class="fill">小節をまたぐ変化</h2><button id="showAll" hidden>1小節内の変化も見る</button></div>
+<p class="note" id="sweepHint"></p><div class="scroll" id="cross"></div>
+<p class="note">変化量は区間を直線で近似した値です。楽器の出入り、演奏の強弱、音域の移動でも同じ変化が生じます。</p></section>
+<section><details><summary>数値と推定の読み方</summary>
+<ol><li>四分音符を原則8分割し、各時点で音量、明るさ、スペクトル重心、広がりと左右の差を測ります。表は音量が小節の実効値、その他が活動区間の中央値です。</li>
+<li>高域比は2.6〜5.2 kHzと5.5〜9 kHzのパワーの和を、0.2〜2.6 kHzと比較します。スペクトル重心は200 Hz〜9.8 kHzの振幅から計算します。低域通過フィルターの設定値を直接読み取ったものではありません。</li>
+<li>反復の検出は音の波形を一時的に比較します。同じ楽器が拍に合わせて同じ単音を繰り返す場合も反応します。右から左は RL、左から右は LR です。候補がなくても残響がないとは断定できません。</li>
+<li>余韻は新しい打点がない減衰から探します。十分な減衰幅と直線性がある場合だけ60 dB減衰時間を参考表示します。楽器自体のリリース、ペダルとの区別には単独パートの確認が必要です。</li>
+<li>検出した候補は人が確認するための目印です。原音の断片や分離ステムは再演には使用しません。</li></ol></details></section>
+</main>
+<script>
+'use strict'
+const data=/*DATA*/, $=name=>document.getElementById(name)
+const {meta,reports,samples,names}=data,R=reports.reference,P=reports.performance,N=R.bars.length
+const metrics=[['rms_db','音量','dBFS','グラフは短い区間ごとの実効値。表は小節全体の実効値です。'],['air_ratio_db','高域比','dB','値が上がるほど中域に対する高域の割合が増えます。'],['centroid_hz','スペクトル重心','Hz','高いほど明るく聞こえる傾向があります。'],['side_mid_db','左右の広がり','dB','中央成分に対する左右差のレベル。値が上がると広がる傾向があります。'],['pan_db','左右の音量差','dB','プラスは右、マイナスは左が強い状態です。'],['crest_db','ピークと平均の差','dB','音の立ち上がりや強弱の変化を探す参考値です。']]
+const time=v=>{const u=Math.round(v*100);return Math.floor(u/6000)+':'+(u%6000/100).toFixed(2).padStart(5,'0')}
+const value=(v,i)=>(Math.abs(v)<.0001?0:v).toFixed(i===2?0:1)
+const signed=(v,i)=>(v>0?'+':'')+value(v,i)
+let bar=1,index=1
+$('name').textContent=meta.title
+$('summary').textContent=N+'小節　／　反復区間 '+meta.body_s.toFixed(3)+' 秒　／　'+(P?'原音と再演の比較':'原音の測定')
+$('comp').hidden=!P
+if(!P)$('comp').style.display='none'
+metrics.forEach((m,i)=>$('metric').add(new Option(m[1]+' ('+m[2]+')',i)))
+$('metric').value=index
+$('metric').onchange=()=>{index=+$('metric').value;render()}
+for(let i=1;i<=N;i++){
+ const b=document.createElement('button');b.textContent=i;b.onclick=()=>choose(i);$('bars').append(b)
+}
+function choose(i){bar=Math.min(N,Math.max(1,i));render()}
+$('prev').onclick=()=>choose(bar-1);$('next').onclick=()=>choose(bar+1)
+function jump(label,n,metric){
+  const b=document.createElement('button')
+  b.className='jump'
+  b.textContent=label
+  b.title='第'+n+'小節の'+metrics[metric][1]+'へ'
+  b.onclick=()=>{index=metric;$('metric').value=index;choose(n);$('details').scrollIntoView?.({block:'start'})}
+  return b
+}
+function table(id,keys,rows){
+ const tbl=document.createElement('table')
+ for(const [i,row] of [keys,...rows].entries()){
+  const tr=tbl.insertRow()
+  for(const word of row){const t=document.createElement(i?'td':'th');if(typeof word==='object'&&word!==null)t.append(word);else t.textContent=word;tr.append(t)}
+ }
+ $(id).replaceChildren(tbl)
+}
+function series(k,detail){
+ const src=samples[k]
+ return (detail?src.filter(p=>p[0]===bar):src).map(t=>[t,t[4+index]+(index===0&&k==='performance'?meta.matched_gain_db:0)])
+}
+function draw(id,detail){
+ const canvas=$(id),ctx=canvas.getContext('2d')
+ const ratio=Math.min(3,window.devicePixelRatio||1)
+ const W=canvas.clientWidth,H=canvas.clientHeight
+ canvas.width=W*ratio;canvas.height=H*ratio;ctx.scale(ratio,ratio)
+ const a=series('reference',detail),b=P?series('performance',detail):[]
+ const vals=[...a,...b].map(v=>v[1]).sort((u,v)=>u-v)
+ let lo=vals[Math.floor(.01*vals.length)],hi=vals[Math.floor(.99*vals.length)]
+ const pad=Math.max(1,(hi-lo)*.1);lo-=pad;hi+=pad
+ const left=53,w=W-left-10,h=H-54,top=12
+ const px=i=>left+w*(i+.5)/a.length,py=q=>top+h-h*(Math.min(hi,Math.max(lo,q))-lo)/(hi-lo)
+ ctx.font='12px system-ui';ctx.lineWidth=1;ctx.fillStyle='#475e6e'
+ for(let i=0;i<=4;i++){
+   const v=lo+(hi-lo)*i/4, y=py(v);ctx.strokeStyle='#dbe4eb'
+   ctx.beginPath();ctx.moveTo(left,y);ctx.lineTo(left+w,y);ctx.stroke()
+   ctx.textAlign='right';ctx.fillText(value(v,index),left-8,y+4)
+ }
+ const major=detail?Math.max(1,Math.ceil(a.length/8/(w/65))):Math.max(1,Math.ceil(N/(w/43)))
+ a.forEach((pt,i)=>{
+   if(!detail&&pt[0][0]===bar){ctx.fillStyle='#d7edee';ctx.fillRect(px(i-.5),top,w/a.length+1,h)}
+   const v=pt[0][detail?1:0]
+   if((detail?v%major===0:pt[0][1]===0&&(v-1)%major===0)){
+     ctx.fillStyle='#485e71';ctx.textAlign='center';ctx.fillText(detail?'+'+v:v,px(i),top+h+20)
+   }
+ })
+ for(const [set,color]of [[b,'#b55229'],[a,'#007a72']]){
+   if(!set.length)continue
+   ctx.beginPath();ctx.lineWidth=detail?2.5:1.45;ctx.strokeStyle=color
+   set.forEach(([pt,v],i)=>{if(!i)ctx.moveTo(px(i),py(v));else ctx.lineTo(px(i),py(v))})
+   ctx.stroke()
+ }
+ const pick=e=>Math.max(0,Math.min(a.length-1,Math.floor((e.offsetX-left)/w*a.length)))
+ function read(i){
+   const pt=a[i][0],v=a[i][1]
+   $('cursor').textContent='第'+pt[0]+'小節　+'+pt[1]+'拍　｜　原音 '+time(pt[2])+'　動画 '+time(pt[3])+'　｜　'+value(v,index)+' '+metrics[index][2]+(P?'　再演 '+value(b[i][1],index)+' '+metrics[index][2]:'')
+ }
+ if(detail){read(0);canvas.onpointermove=e=>read(pick(e))}
+ canvas.onclick=e=>detail?read(pick(e)):choose(a[pick(e)][0][0])
+}
+function render(){
+ const row=R.bars[bar-1]
+ $('bar').textContent='第'+bar+'小節　'+row.meter
+ $('stamps').textContent='原音 '+time(meta.source_s+row.offset_s)+'　演奏音声 '+time(meta.clean_s+row.offset_s)+'　動画 '+time(meta.video_s+row.offset_s)
+ $('prev').disabled=bar===1;$('next').disabled=bar===N
+ ;[...$('bars').children].forEach((b,i)=>b.classList.toggle('on',i===bar-1))
+ $('explain').textContent=metrics[index][3]+'　横軸は小節内の四分音符数です。'
+ draw('graph',false);draw('curve',true)
+ table('values',['項目','原音',...(P?['再演','差']:[])],metrics.map(([k,name,unit],i)=>{
+   const a=i===0?row.power_db:row.metrics[k],r=P?.bars[bar-1],b=P?(i===0?r.power_db+meta.matched_gain_db:r.metrics[k]):0
+   return [name+' ('+unit+')',value(a,i),...(P?[value(b,i),signed(b-a,i)]:[])]
+ }))
+ $('alignment').textContent=P?'比較時のみ再演に一律 '+signed(meta.matched_gain_db,0)+' dB を適用。差は再演から原音を引いた値です。':'音量は dBFS、時間は秒で表示しています。'
+ const host=$('evidence');host.replaceChildren()
+ for(const key of Object.keys(reports)){
+  const info=reports[key],z=info.bars[bar-1],ul=document.createElement('ul')
+  const t=document.createElement('strong');t.textContent=key==='reference'?'原音':'再演';host.append(t,ul)
+  const add=line=>{const li=document.createElement('li');li.textContent=line;ul.append(li)}
+  add('冒頭から後半の高域比 '+signed(z.first_last.air_ratio_db,1)+' dB、音量 '+signed(z.first_last.rms_db,1)+' dB')
+  const list=info.trends.filter(a=>a.bar===bar&&a.last_bar===bar).sort((a,b)=>b.trend-a.trend)
+  if(list.length)add(list.slice(0,3).map(c=>'+'+c.at_q+'拍 '+names[c.kind]).join('、'))
+  if(z.echoes.length)add('反復候補　'+z.echoes.slice(0,3).map(e=>e.path+' '+e.ms+' ms'+(e.meter_collision?'（拍に一致）':'')).join('、'))
+  if(z.stereo.type)add('左右の短いずれ '+z.stereo.short_lag_ms+' ms')
+  if(z.comb.type)add('短い遅延または音程の移動 '+z.comb.low_ms+'〜'+z.comb.high_ms+' ms')
+  if(z.pulse.type)add('周期的な音量変化 '+z.pulse.hz+' Hz。打点の反復も確認')
+  for(const r of z.tails.slice(0,2))add('余韻候補　'+r.span_ms+' ms で '+r.drop_db+' dB 減衰'+(r.t60_proxy_s?'、60 dB換算 約'+r.t60_proxy_s+'秒':''))
+ }
+}
+function rangeText(t){return t.bar===t.last_bar?String(t.bar):t.bar+'〜'+t.last_bar}
+function showDifferences(){
+ if(!P)return
+ const runs=meta.differences||[]
+ $('diff').hidden=false
+ const advice={power_db:['音量が低い','音量が高い'],air_ratio_db:['高域の割合が小さい','高域の割合が大きい'],side_mid_db:['中央寄り','左右に広い'],pan_db:['やや左寄り','やや右寄り']}
+ const view={power_db:0,air_ratio_db:1,side_mid_db:3,pan_db:4}
+ if(runs.length)table('diffTable',['小節','該当項目','平均差','最大差の小節','原音に比べた再演'],runs.map(t=>[
+  jump(rangeText(t),t.largest_bar,view[t.metric]),t.label,signed(t.mean_db,1)+' dB','第'+t.largest_bar+'小節',advice[t.metric][t.mean_db<0?0:1]
+ ]))
+ $('diffHint').textContent=(runs.length?'':'条件を満たす区間はありません。')+'高域比は1.8 dB、それ以外は1.5 dB以上の差が同じ向きに2小節以上続く区間、または差がその倍以上の1小節を掲載。音の少ない区間は保留します。楽器の抜けや音域の違いも確認してください。'
+}
+let alsoShort=false
+function showTrends(){
+ const view={darken:1,brighten:1,fade:0,swell:0,widen:3,narrow:3,leftward:4,rightward:4}
+ const items=R.trends.filter(t=>alsoShort||t.last_bar>t.bar)
+ const f=v=>v==null?'—':signed(v,0)+' dB'
+ $('sweepHint').textContent=(P?'同じ区間での変化量を比較しました。両方が鳴っているところが少ない場合は保留します。':'原音内で見つかった変化です。')+'　表示 '+items.length+'件'
+ $('showAll').hidden=!R.trends.some(t=>t.bar===t.last_bar)
+ $('showAll').textContent=alsoShort?'小節をまたぐ変化に絞る':'1小節内の変化も見る'
+ table('cross',['小節','原音位置','変化の候補',...(P?['原音の変化','再演の変化','比較']:['変化量'])],items.map(t=>{
+  const c=t.comparison||{}
+  return [jump(rangeText(t),t.bar,view[t.kind]),time(t.source_s),names[t.kind],...(P?[f(c.ref_db),f(c.perf_db),c.description]:[f(t.change)])]
+ }))
+}
+$('showAll').onclick=()=>{alsoShort=!alsoShort;showTrends()}
+showDifferences()
+showTrends()
+window.addEventListener('resize',render);render()
+</script></html>

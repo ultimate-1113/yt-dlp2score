@@ -1,0 +1,4 @@
+interface:
+  display_name: "yt-dlp2score"
+  short_description: "URL・録音を採譜し、独立音源で合奏、パート譜、練習動画まで作る"
+  default_prompt: "$yt-dlp2score でこの音源を解析し、全小節を確認した合奏譜とパート譜、原音を混ぜない演奏、同期動画を作ってください。"

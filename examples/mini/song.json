@@ -1,0 +1,212 @@
+{
+  "title": "North Window",
+  "bpm": 112,
+  "tempo": {
+    "3": 120
+  },
+  "meters": [
+    "4/4*2",
+    "5/4",
+    "3/4"
+  ],
+  "pickup_q": "1/2",
+  "pad_q": "1/2",
+  "count_in_q": 4,
+  "tail_q": "1/2",
+  "source_downbeat_s": 0.535714286,
+  "fifths": 0,
+  "tracks": [
+    {
+      "id": "reed",
+      "kind": "synth",
+      "name": "Reed",
+      "program": 71,
+      "wave": "reed",
+      "db": -4,
+      "pan": -0.12,
+      "room": 0.14,
+      "automation": {
+        "lpf": [
+          [
+            1,
+            0,
+            13000
+          ],
+          [
+            2,
+            2,
+            1800
+          ],
+          [
+            3,
+            0,
+            9000
+          ]
+        ],
+        "room": [
+          [
+            1,
+            0,
+            0.11
+          ],
+          [
+            2,
+            3,
+            0.31
+          ],
+          [
+            3,
+            0,
+            0.1
+          ]
+        ],
+        "comb_ms": [
+          [
+            1,
+            0,
+            6
+          ],
+          [
+            2,
+            3,
+            9
+          ],
+          [
+            3,
+            3,
+            4
+          ]
+        ],
+        "comb_mix": [
+          [
+            1,
+            0,
+            0
+          ],
+          [
+            1,
+            3,
+            0.2
+          ],
+          [
+            2,
+            4,
+            0.05
+          ],
+          [
+            3,
+            4,
+            0
+          ]
+        ],
+        "depth_db": [
+          [
+            1,
+            0,
+            0
+          ],
+          [
+            2,
+            0,
+            1.25
+          ],
+          [
+            3,
+            0,
+            0
+          ]
+        ],
+        "width": [
+          [
+            1,
+            0,
+            1
+          ],
+          [
+            2,
+            3,
+            1.3
+          ],
+          [
+            3,
+            4,
+            0.93
+          ]
+        ]
+      },
+      "echo_taps": [
+        {
+          "seconds": 0.268,
+          "db": -16,
+          "pan": -0.68,
+          "from": [
+            1,
+            0
+          ],
+          "to": [
+            2,
+            4
+          ]
+        },
+        {
+          "seconds": 0.536,
+          "db": -21,
+          "pan": 0.76,
+          "from": [
+            1,
+            0
+          ],
+          "to": [
+            2,
+            4
+          ]
+        }
+      ],
+      "comb_hz": 0.67,
+      "comb_depth_ms": 1.2,
+      "pulse_q": 0.75
+    },
+    {
+      "id": "keys",
+      "kind": "synth",
+      "name": "Piano",
+      "wave": "keys",
+      "program": 0,
+      "clef": "bass",
+      "db": -7,
+      "pan": 0.17,
+      "pedal": [
+        [
+          [
+            1,
+            0
+          ],
+          [
+            1,
+            4
+          ]
+        ],
+        [
+          [
+            3,
+            0
+          ],
+          [
+            3,
+            3
+          ]
+        ]
+      ]
+    },
+    {
+      "id": "kit",
+      "kind": "drums",
+      "name": "Percussion",
+      "db": -8,
+      "clef": "percussion"
+    }
+  ],
+  "credits": [
+    "North Window • original demonstration study. Procedural instruments."
+  ]
+}
