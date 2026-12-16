@@ -1,6 +1,6 @@
 """Read-only reference path. Analysis exports numbers, never samples, to the performance project."""
 
-import math, subprocess, tempfile
+import math, subprocess, tempfile, re
 from pathlib import Path
 from fractions import Fraction as Q
 from urllib.parse import urlparse
@@ -15,7 +15,11 @@ SR = 24000
 def ingest(root, src):
     a = Path(root).resolve() / "analysis"
     dest = a / "reference.flac"
-    check(not dest.exists(), "reference already exists, choose a new project or archive analysis/ first")
+    wide = a / "reference48.flac"
+    check(
+        not dest.exists() and not wide.exists(),
+        "reference already exists, choose a new project or archive analysis/ first",
+    )
     a.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=a) as td:
         if urlparse(src).scheme.lower() in ("https", "http"):
@@ -44,12 +48,17 @@ def ingest(root, src):
             check(file.is_file(), f"file missing: {file.name}")
             origin = "attachment"
         tmp = Path(td) / "ref.flac"
-        subprocess.run(
+        hi = Path(td) / "wide.flac"
+        # Some systems pair a full ffmpeg with a probe limited to a few demuxers.
+        # Read the native rate from the decoder that actually consumed the file.
+        decoded = subprocess.run(
             [
                 "ffmpeg",
                 "-nostdin",
+                "-nostats",
+                "-hide_banner",
                 "-v",
-                "error",
+                "info",
                 "-protocol_whitelist",
                 "file,pipe",
                 "-i",
@@ -68,18 +77,43 @@ def ingest(root, src):
                 "-sample_fmt",
                 "s16",
                 str(tmp),
+                "-map",
+                "0:a:0",
+                "-vn",
+                "-map_metadata",
+                "-1",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-c:a",
+                "flac",
+                "-sample_fmt",
+                "s32",
+                str(hi),
             ],
-            check=True,
+            stderr=subprocess.PIPE,
         )
+        if decoded.returncode:
+            raise ValueError(
+                "cannot decode input audio: "
+                + decoded.stderr.decode("utf-8", "replace").splitlines()[-1][:220]
+            )
+        header = decoded.stderr.split(b"Stream mapping:", 1)[0]
+        found = re.search(rb"Stream #0:[^\r\n]*Audio:[^\r\n]*?([0-9]{4,6}) Hz", header)
+        hz = int(found[1]) if found else None
         info = sf.info(tmp)
         check(info.frames >= SR / 2, "insufficient audio")
         result = {
             "origin": origin,
             "input_sha256": sha(file),
             "analysis_sha256": sha(tmp),
+            "wide_sha256": sha(hi),
+            "input_hz": hz,
             "seconds": info.frames / SR,
             "hz": SR,
         }
+        hi.replace(wide)
         tmp.replace(dest)
         save(a / "origin.json", result)
     return result
@@ -271,11 +305,73 @@ def rough_tones(y, lo=30, hi=95):
     return pitches
 
 
+def compare_attacks(s, wave):
+    """Distinct attacks are listening cues. They are not evidence for adding or deleting a note."""
+    pickup = -s.seconds(-s.pick)
+    src = excerpt(s.root, s.ref0 - pickup, s.duration + pickup, mono=True)
+
+    def detect(x):
+        pad = round(0.12 * SR)
+        return [
+            round(t - 0.12 - pickup, 5)
+            for t, _ in attack_indices(np.pad(x, pad))
+            if 0.12 <= t < s.duration + pickup + 0.12
+        ]
+
+    a, b = detect(src), detect(wave.mean(axis=1))
+    used_a, used_b = set(), set()
+    candidates = []
+    import bisect
+
+    for i, t in enumerate(a):
+        left = bisect.bisect_left(b, t - 0.062)
+        for j in range(left, bisect.bisect_right(b, t + 0.062)):
+            candidates.append((abs(t - b[j]), i, j))
+    for delta, i, j in sorted(candidates):
+        if i not in used_a and j not in used_b:
+            used_a.add(i)
+            used_b.add(j)
+    unmatched = [(t, "source_only") for i, t in enumerate(a) if i not in used_a]
+    unmatched += [(t, "performance_only") for i, t in enumerate(b) if i not in used_b]
+    onsets = [(s.seconds(n.a), n.id) for n in s.notes]
+    times = [p[0] for p in onsets]
+    report = []
+    for t, kind in sorted(unmatched):
+        bar, q0 = s.loc(t)
+        if bar == 0:
+            q0 += float(s.pick)
+        i = bisect.bisect_left(times, t - 0.062)
+        j = bisect.bisect_right(times, t + 0.062)
+        report.append(
+            [
+                bar,
+                s.section_mark(bar),
+                round(q0, 4),
+                kind,
+                round(s.ref0 + t, 6),
+                round(s.lead(False) / 48000 + t, 6),
+                round(s.lead(True) / 48000 + t, 6),
+                " ".join(name for _, name in onsets[i:j]),
+            ]
+        )
+    table(
+        s.root / "analysis/attack-check.csv",
+        ["bar", "mark", "at_q", "listen_for", "source_s", "clean_s", "video_s", "nearby_note_ids"],
+        report,
+    )
+    return {
+        "source_only": len(a) - len(used_a),
+        "performance_only": len(b) - len(used_b),
+        "paired": len(used_a),
+    }
+
+
 def inspect(root, mix=None):
     s = Song(root, notes=(Path(root) / "notes.csv").is_file())
     results = []
     details = []
     wave = None
+    pickup = -s.seconds(-s.pick)
     if mix:
         from scipy.signal import resample_poly
 
@@ -284,8 +380,8 @@ def inspect(root, mix=None):
             rate == 48000 and len(wave) >= s.lead(False) + s.cycle(),
             "use the clean, sample-accurate ensemble FLAC",
         )
-        wave = resample_poly(wave[s.lead(False) : s.lead(False) + s.cycle()], 1, 2)
-    for j in range(1, s.n + 1):
+        wave = resample_poly(wave[s.lead(False) + s.sample(-s.pick) : s.lead(False) + s.cycle()], 1, 2)
+    for j in s.order:
         m = s.bars[j]
         start = m.sec
         duration = s.seconds(m.b) - start
@@ -323,7 +419,7 @@ def inspect(root, mix=None):
         delta = []
         mae = ""
         if wave is not None:
-            demo = wave[round(start * SR) : round((start + duration) * SR)]
+            demo = wave[round((pickup + start) * SR) : round((pickup + start + duration) * SR)]
             delta = np.asarray(meters(demo)) - src
 
             def dbs(a):
@@ -386,12 +482,27 @@ def inspect(root, mix=None):
         ],
         details,
     )
-    return {"bars": len(results), "detected_attacks": len(details), "file": "analysis/bar-review.csv"}
+    report = {
+        "bars": s.n,
+        "pickup": bool(s.pick),
+        "reviewed_rows": len(results),
+        "detected_attacks": len(details),
+        "file": "analysis/bar-review.csv",
+    }
+    if wave is not None:
+        report["listen_for"] = compare_attacks(s, wave)
+    return report
 
 
-def trace(root, tid, stem):
+def trace(root, tid, stem, channel="mid", tag=None):
     s = Song(root)
+    check("/" not in stem and "\\" not in stem and stem not in ("", ".", ".."), "invalid analysis stem")
+    check(channel in ("mid", "side", "left", "right"), "choose mid, side, left or right")
+    if tag is not None:
+        check(re.fullmatch(r"[A-Za-z0-9_-]{1,40}", tag), "invalid trace tag")
+    label = tid + ("-" + tag if tag else "" if channel == "mid" else "-" + channel)
     part = s.parts[tid]
+    recording_duration = sf.info(s.root / "analysis" / (stem + ".flac")).duration
     check(part, "empty track")
     check(all(i.b <= j.a for i, j in zip(part, part[1:])), "use one monophonic track per voice")
     out = []
@@ -401,7 +512,17 @@ def trace(root, tid, stem):
         start = s.seconds(r.a)
         duration = s.seconds(r.b) - start
         pad = 0.05
-        x = excerpt(root, s.ref0 + start - pad, duration + 2 * pad, stem)
+        at = s.ref0 + start - pad
+        duration_available = recording_duration - at
+        check(duration_available >= duration + pad - 2 / SR, "note beyond reference")
+        stereo = excerpt(root, at, min(duration + 2 * pad, duration_available), stem, mono=False)
+        stereo = np.pad(stereo, ((0, max(0, round((duration + 2 * pad) * SR) - len(stereo))), (0, 0)))
+        x = {
+            "mid": stereo.mean(1),
+            "side": (stereo[:, 0] - stereo[:, -1]) * 0.5,
+            "left": stereo[:, 0],
+            "right": stereo[:, -1],
+        }[channel]
         times = np.arange(0, duration - 1e-8, step)
         if not len(times):
             continue
@@ -447,6 +568,29 @@ def trace(root, tid, stem):
         gains = moving(np.asarray(gain) - np.median(np.asarray(gain)[ok] if np.any(ok) else gain), 8)
         # Fade to the written note in stretches with no trustworthy pitch.
         factor = np.clip(ndimage.gaussian_filter1d(ok.astype(float), 3) * 1.5, 0, 1)
+        # Quantify variation only on a contiguous reliable run. Do not bridge a noisy consonant.
+        edges = np.flatnonzero(np.diff(np.r_[False, ok, False].astype(int))).reshape(-1, 2)
+        rate, depth = "", ""
+        if len(edges):
+            a, b = max(edges, key=lambda z: z[1] - z[0])
+            if b - a >= 50:
+                contour = ss.detrend(cents[a:b])
+                spec = np.abs(fft.rfft(contour * np.hanning(len(contour)), 2048))
+                freq = fft.rfftfreq(2048, step)
+                indices = np.where((freq >= 3) & (freq <= 9))[0]
+                top = indices[spec[indices].argmax()]
+                width = 0.5 * (np.percentile(contour, 95) - np.percentile(contour, 5))
+                if width >= 4 and spec[top] > 0.4 * spec.max():
+                    rate, depth = round(float(freq[top]), 2), round(float(width), 1)
+        high = ss.sosfilt(ss.butter(3, 4000, btype="high", fs=SR, output="sos"), x)
+
+        def brightness(ms):
+            lo, hi = [round((pad + v) * SR) for v in ms]
+            return (
+                round(10 * math.log10(max(1.0e-12, float(np.mean(high[lo:hi] ** 2)))), 2) if hi > lo else ""
+            )
+
+        edge = min(0.045, duration / 3)
         for dt, c, g, p, w in zip(times, cents, gains, conf, factor):
             out.append([r.id, round(dt, 3), round(c * w, 2), round(g * w, 2), round(p, 3)])
         summary.append(
@@ -458,23 +602,46 @@ def trace(root, tid, stem):
                 round(float(ok.mean()), 3),
                 round(float(np.median(cents * factor)), 2),
                 int(ok.mean() < 0.5),
+                rate,
+                depth,
+                brightness((-pad, 0)),
+                brightness((0, edge)),
+                brightness((duration - edge, duration)),
+                brightness((duration, duration + pad)) if duration_available >= duration + 2 * pad else "",
             ]
         )
     table(
-        s.root / "analysis" / ("trace-" + tid + ".csv"),
+        s.root / "analysis" / ("trace-" + label + ".csv"),
         ["id", "offset_s", "cents", "db", "confidence"],
         out,
     )
     table(
-        s.root / "analysis" / ("quality-" + tid + ".csv"),
-        ["id", "bar", "written", "frames", "usable_fraction", "median_cents", "check_pitch"],
+        s.root / "analysis" / ("quality-" + label + ".csv"),
+        [
+            "id",
+            "bar",
+            "written",
+            "frames",
+            "usable_fraction",
+            "median_cents",
+            "check_pitch",
+            "vibrato_candidate_hz",
+            "half_range_ct",
+            "high_pre_db",
+            "high_attack_db",
+            "high_end_db",
+            "high_after_db",
+        ],
         summary,
     )
     return {
         "track": tid,
         "notes": len(part),
         "points": len(out),
-        "review_before_use": "analysis/trace-" + tid + ".csv -> controls/" + tid + ".csv",
+        "channel": channel,
+        "stem": stem,
+        "uncertain": sum(row[6] for row in summary),
+        "review_before_use": "analysis/trace-" + label + ".csv -> controls/" + tid + ".csv",
     }
 
 

@@ -4,10 +4,11 @@ import {join} from 'node:path'
 import vm from 'node:vm'
 import assert from 'node:assert/strict'
 const dir=process.argv[2]
-const html=readFileSync(join(dir,'index.html'),'utf8')
+const html=readFileSync(join(dir,process.argv[3]||'index.html'),'utf8')
 const fields={}
 class Element{
  constructor(){this.children=[];this.currentTime=0;this.readyState=0;this.paused=true;this.value='';this.seeking=false}
+ setAttribute(key,value){this[key]=value}
  add(a){this.append(a);if(this.children.length===1)this.value=a.value}
  append(a){this.children.push(a)}
  pause(){this.paused=true}
@@ -35,7 +36,7 @@ for(const laps of cfg.laps){
    if(!cfg.passes[laps].files[k][type])continue
    change('which',type)
    const el=run('el')
-   assert.ok(existsSync(join(dir,el.src)))
+   assert.ok(existsSync(join(dir,decodeURIComponent(el.src))))
    const start=run('wasBase')
    change('rate',2)
    scrub(start+.1)
@@ -52,9 +53,28 @@ for(const laps of cfg.laps){
     close(el.currentTime,target??sec)
     trials++
    }
+   for(const lap of [1,laps,Math.min(2,laps),1]){
+    const b=lap===1?1:cfg.back
+    change('bar',cfg.back)
+    change('lap',lap)
+    change('bar',b)
+    close(el.currentTime,start+cfg.bars[b-1][1]+(lap-1)*cfg.period)
+    assert.equal(+get('lap').value,lap)
+    assert.equal(+get('bar').value,b)
+    if(lap>1){
+     const at=el.currentTime
+     scrub(at-1/48000)
+     assert.equal(+get('lap').value,lap-1)
+     assert.equal(+get('bar').value,cfg.bars.length)
+     scrub(at)
+     assert.equal(+get('lap').value,lap)
+     assert.equal(+get('bar').value,cfg.back)
+    }
+    trials++
+   }
    get('again').onclick()
    close(el.currentTime,0)
-   for(const a of get('links').children)assert.ok(existsSync(join(dir,a.href)))
+   for(const a of get('links').children)assert.ok(existsSync(join(dir,decodeURIComponent(a.href))))
   }
  }
 }

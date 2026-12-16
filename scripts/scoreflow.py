@@ -26,6 +26,21 @@ def parser():
     c.add_argument("--limit", type=float, default=720)
     c = cmd("review", "measure every bar and suggest missed attacks")
     c.add_argument("--mix", type=Path, help="master/ensemble.flac")
+    c = cmd("spectrum", "compare a clean performance with the recording at matched times and frequencies")
+    c.add_argument("--mix", required=True, type=Path)
+    c.add_argument("--laps", type=int, default=1)
+    c.add_argument("--bars", help="optional focus e.g. 9-12")
+    c.add_argument(
+        "--per-bar-hz",
+        action="store_true",
+        help="also write frequency bins per bar, restricted by --bars if given",
+    )
+    c.add_argument(
+        "--gain-db", type=float, help="one fixed gain across the whole comparison (default RMS match)"
+    )
+    c.add_argument("--offset-ms", type=float, default=0.0, help="add to the source downbeat")
+    c.add_argument("--window", default=8192, type=int)
+    c.add_argument("--tag", default="spectrum", help="report folder in analysis/")
     c = cmd("effects", "find sweeps, level changes, stereo motion, delay, tails, modulation and confounds")
     c.add_argument("--stem", default="reference")
     c.add_argument("--mix", type=Path, help="optional corresponding clean 48 kHz FLAC or WAV")
@@ -39,6 +54,8 @@ def parser():
     c = cmd("trace", "propose monophonic numerical pitch and gain curves at 10 ms")
     c.add_argument("track")
     c.add_argument("--stem", default="reference")
+    c.add_argument("--channel", choices=["mid", "side", "left", "right"], default="mid")
+    c.add_argument("--tag", help="keep a separately named trial")
     cmd("lint", "validate meter, events, automation, pedals and track IDs")
     c = cmd("build", "make a new release without the reference")
     c.add_argument("--out", type=Path)
@@ -49,23 +66,70 @@ def parser():
     c.add_argument("--width", default=1280, type=int)
     c.add_argument("--fps", default=48, type=int)
     c.add_argument("--no-pdf", action="store_true", help="engrave XML only")
+    c.add_argument(
+        "--diagnostics", action="store_true", help="also write first-pass dry, direct and return WAVs"
+    )
+    c.add_argument("--mp3", action="store_true", help="also encode clean and practice MP3s")
+    c.add_argument("--height", type=int, help="even output height, otherwise 16:9")
+    c.add_argument("--fade", type=float, default=2, help="last seconds to fade in fixed-duration movies")
+    c = sub.add_parser("audition", help="matched A/B listening for short passages from two clean releases")
+    c.add_argument("a", type=Path, help="first release folder")
+    c.add_argument("b", type=Path, help="second release, or repeat the first to isolate processing")
+    c.add_argument("--bars", required=True, help="printed bar range, e.g. 9-12")
+    c.add_argument("--part", default="ensemble", help="all or comma-separated part/group IDs")
+    c.add_argument("--out", type=Path, required=True, help="new comparison folder outside both releases")
+    c.add_argument("--margin-ms", type=float, default=300, help="extra context at the beginning and end")
+    for side in ("left", "right"):
+        c.add_argument("--" + side, choices=("final", "dry", "direct", "return"), default="final")
+    c = sub.add_parser("rescreen", help="redraw a release movie and copy its approved AAC bitstream")
+    c.add_argument("folder", type=Path)
+    c.add_argument("movie", help="relative path from release, e.g. 2x/video/ensemble.mp4")
+    c.add_argument("--out", type=Path, required=True, help="new .mp4 outside the release")
+    for flag in ("width", "height", "fps", "screen-bars"):
+        c.add_argument("--" + flag, type=int)
+    c.add_argument("--work", help="override the first line of the header")
+    c.add_argument("--title", help="override the second line of the header")
     c = sub.add_parser("check", help="re-open and validate a completed self-contained release")
     c.add_argument("folder", type=Path)
+    c.add_argument("--rebuild", action="store_true", help="independently regenerate and compare master PCM")
+    c.add_argument("--bank", type=Path, help="same approved bank, if needed by --rebuild")
     c = sub.add_parser("pack", help="check hashes and create a new portable ZIP")
     c.add_argument("folder", type=Path)
     c.add_argument("archive", type=Path)
+    c.add_argument(
+        "--layout",
+        choices=("standard", "practice"),
+        default="standard",
+        help="portable project or Japanese practice folders with a local player",
+    )
+    c.add_argument("--title", help="practice folder prefix (default song title)")
+    c.add_argument("--edition", help="practice folder label for one pass (default 1周版)")
     return p
 
 
 def run(a):
     if a.cmd == "doctor":
-        libs = "numpy scipy soundfile PIL verovio cairosvg fitz onnxruntime".split()
+        libs = "numpy scipy soundfile PIL verovio cairosvg pymupdf onnxruntime".split()
         return {
             "python": platform.python_version(),
             "modules": {l: bool(importlib.util.find_spec(l)) for l in libs},
             "tools": {t: shutil.which(t) for t in ("yt-dlp", "ffmpeg", "ffprobe", "fc-match")},
             "fluid": ctypes.util.find_library("fluidsynth"),
         }
+    if a.cmd == "spectrum":
+        from spectrum import measure
+
+        return measure(
+            a.project,
+            a.mix,
+            laps=a.laps,
+            bars=a.bars,
+            gain_db=a.gain_db,
+            offset_ms=a.offset_ms,
+            window=a.window,
+            tag=a.tag,
+            per_bar_hz=a.per_bar_hz,
+        )
     if a.cmd == "effects":
         from effects import audit
 
@@ -81,18 +145,34 @@ def run(a):
             return analysis.inspect(a.project, a.mix)
         if a.cmd == "draft":
             return analysis.draft(a.project, a.track, a.stem, a.low, a.high, a.poly, a.grid)
-        return analysis.trace(a.project, a.track, a.stem)
+        return analysis.trace(a.project, a.track, a.stem, a.channel, a.tag)
     if a.cmd == "lint":
-        return Song(a.project).summary()
+        from engines import control_map
+
+        s = Song(a.project)
+        return {**s.summary(), "curves": {k: len(control_map(s, k)) for k in s.tracks}}
+    if a.cmd == "audition":
+        from audition import compare
+
+        return compare(a)
+    if a.cmd == "rescreen":
+        from rescreen import redraw
+
+        return redraw(a)
     if a.cmd in ("check", "pack"):
         from verify import validate
 
-        result = validate(Song(a.folder / "project"), a.folder)
+        s = Song(a.folder / "project")
+        result = validate(s, a.folder)
         if a.cmd == "check":
+            if a.rebuild:
+                from reproduce import reproduce
+
+                result["rebuild"] = reproduce(s, a.folder, a.bank)
             return result
         from build import pack
 
-        return pack(a.folder, a.archive)
+        return pack(a.folder, a.archive, a.layout, a.title, a.edition)
     if a.cmd == "build":
         from build import build
 

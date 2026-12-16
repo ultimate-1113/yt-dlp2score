@@ -143,6 +143,8 @@ class Song:
         check(self.title, "missing title")
         self.tracks = {t["id"]: t for t in c["tracks"]}
         check(0 < len(self.tracks) == len(c["tracks"]), "missing or duplicate track")
+        self.rest_mode = c.get("rest_mode", "natural")
+        check(self.rest_mode in ("natural", "gate"), "rest_mode must be natural or gate")
         for tid, t in self.tracks.items():
             check(ID.fullmatch(tid) and tid.lower() not in ("ensemble", "all"), f"invalid track {tid}")
             check(t["kind"] in KINDS and t["name"], f"{tid} invalid instrument")
@@ -151,7 +153,11 @@ class Song:
                 f"{tid} invalid clef",
             )
             check(0 <= int(t.get("program", 0)) <= 127, f"{tid} invalid program")
+            check(t.get("rest_mode", self.rest_mode) in ("natural", "gate"), f"{tid}: invalid rest_mode")
             for k, lo, hi in [
+                ("release_ms", 0, 4000),
+                ("preutter_ms", 0, 180),
+                ("postutter_ms", 0, 250),
                 ("db", -80, 18),
                 ("pan", -1, 1),
                 ("room", 0, 1),
@@ -166,6 +172,25 @@ class Song:
                 if k in t:
                     bounded(t[k], lo, hi, f"{tid}: invalid {k}")
         check(len(set(k.lower() for k in self.tracks)) == len(self.tracks), "IDs must be case-unique")
+        self.groups = {}
+        self.labels = {"ensemble": "合奏", **{k: v["name"] for k, v in self.tracks.items()}}
+        for g in c.get("groups", []):
+            k, names = g["id"], g["tracks"]
+            check(
+                ID.fullmatch(k)
+                and k.lower() not in {"all", *(a.lower() for a in self.labels)}
+                and g["name"],
+                f"invalid group ID or name: {k}",
+            )
+            check(
+                isinstance(names, list)
+                and len(names) >= 2
+                and len(set(names)) == len(names)
+                and all(n in self.tracks for n in names),
+                f"{k} needs distinct track IDs",
+            )
+            self.groups[k] = list(names)
+            self.labels[k] = g["name"]
         check(
             len([1 for k, t in self.tracks.items() if not self.kit(k)]) <= 15,
             "split MIDI into banks (>15 pitched tracks)",
@@ -175,6 +200,10 @@ class Song:
         self.clean = self.pick + q(c.get("pad_q", 0))
         self.count = q(c.get("count_in_q", 4))
         self.tail = q(c.get("tail_q", 0))
+        check(not ("tail_s" in c and "tail_q" in c), "choose tail_s or tail_q")
+        self.tail_s = bounded(
+            c.get("tail_s", 0 if all(self.gated(k) for k in self.tracks) else 1.8), 0, 60, "invalid tail_s"
+        )
         check(
             0 <= self.pick <= self.clean <= self.count and self.tail >= 0,
             "invalid pickup, pad, count or tail",
@@ -202,6 +231,28 @@ class Song:
             sec += float(end - pos) * 60 / bpm
             pos = end
         self.end, self.duration, self.n = pos, sec, len(meters)
+        self.repeat_from = c.get("repeat_from", c.get("loop_from", 1))
+        check(c.get("loop_from", self.repeat_from) == self.repeat_from, "conflicting repeat starts")
+        check(
+            type(self.repeat_from) is int and self.repeat_from in self.bars,
+            "repeat_from must be a bar number from 1 through the last bar",
+        )
+        self.return_q = self.bars[self.repeat_from].a
+        self.loop_q = self.end - self.return_q
+        self.sections = {}
+        for j, label in c.get("sections", {}).items():
+            check(
+                str(int(j)) == j and int(j) in self.bars and isinstance(label, str) and label.strip(),
+                "sections should map a printed bar number to a label",
+            )
+            self.sections[int(j)] = label.strip()
+        self.marks = {}
+        for j, label in c.get("marks", {}).items():
+            check(
+                int(j) in self.sections and isinstance(label, str) and label.strip(),
+                "marks require a matching section",
+            )
+            self.marks[int(j)] = label.strip()
         first = self.bars[1]
         if self.pick:
             check(self.pick < first.length, "pickup must be shorter than the first bar")
@@ -290,6 +341,31 @@ class Song:
                         part[j] = r
                     nextkey[r.midi] = r.a
             self.notes = [self.byid[r.id] for r in self.notes]
+            for k, t in self.tracks.items():
+                if t["kind"] == "chiaki":
+                    part = self.parts[k]
+                    check(
+                        not self.pedals[k] and all(a.b <= b.a for a, b in zip(part, part[1:])),
+                        f"{k}: use one monophonic voice without pedal per track",
+                    )
+
+    def gated(self, k):
+        return self.tracks[k].get("rest_mode", self.rest_mode) == "gate"
+
+    def members(self, k):
+        return list(self.tracks) if k == "ensemble" else self.groups.get(k, [k])
+
+    def events(self, k):
+        if k in self.parts:
+            return self.parts[k]
+        return self.notes if k == "ensemble" else [r for r in self.notes if r.track in self.groups[k]]
+
+    def section_mark(self, n):
+        j = max((i for i in self.sections if i <= n), default=0)
+        if j in self.marks:
+            return self.marks[j]
+        label = self.sections.get(j, "")
+        return re.split(r"[\s　／|｜:：]+", label, 1)[0][:6]
 
     def kit(self, k):
         return self.tracks[k]["kind"] == "drums" or self.tracks[k].get("clef") == "percussion"
@@ -322,7 +398,22 @@ class Song:
     def cycle(self):
         return self.sample(self.end)
 
+    def period(self):
+        """Length of the sample-aligned loop, excluding the one-time introduction."""
+        return self.cycle() - self.sample(self.return_q)
+
+    def body_frames(self, laps):
+        return self.cycle() + (laps - 1) * self.period()
+
+    def laps_for(self, frames):
+        return 1 + max(0, (frames - self.lead(True) - self.cycle() + self.period() - 1) // self.period())
+
+    def lap_bars(self, lap):
+        return range(self.repeat_from if lap > 1 else 1, self.n + 1)
+
     def tail_frames(self):
+        if "tail_q" not in self.cfg:
+            return round(self.tail_s * RATE)
         return self.sample(self.end + self.tail) - self.cycle()
 
     def times(self, n=1, video=False):
@@ -331,25 +422,29 @@ class Song:
             (
                 i + 1,
                 r.id,
-                p + self.sample(r.a) + i * self.cycle(),
-                p + self.sample(r.b) + i * self.cycle(),
-                p + self.sample(r.hold) + i * self.cycle(),
+                p + self.sample(r.a) + i * self.period(),
+                p + self.sample(r.b) + i * self.period(),
+                p + self.sample(r.hold) + i * self.period(),
             )
             for i in range(n)
             for r in self.notes
-            if i == 0 or r.bar
+            if i == 0 or r.bar >= self.repeat_from
         ]
 
     def summary(self):
         return dict(
             title=self.title,
             tracks=len(self.tracks),
+            groups=len(self.groups),
             bars=self.n,
             notes=len(self.notes),
             rate=RATE,
             clean_lead=self.lead(False),
             video_lead=self.lead(True),
             cycle=self.cycle(),
+            repeat_from=self.repeat_from,
+            period=self.period(),
+            return_ties=[r.id for r in self.notes if r.a < self.return_q < r.b],
             tail=self.tail_frames(),
             body_seconds=self.duration,
             changes=[

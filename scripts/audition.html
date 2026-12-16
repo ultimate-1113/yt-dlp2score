@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>同じ小節で聴き比べ</title>
+<style>
+:root{color-scheme:dark;--accent:#72e5c5}*{box-sizing:border-box}
+body{background:#0c1c26;color:#f4fafc;font:16px/1.65 system-ui,sans-serif;margin:0}
+main{max-width:720px;margin:7vh auto;padding:4vw;overflow-wrap:anywhere}
+small, a{color:var(--accent)}small{letter-spacing:.09em;font-weight:700}a{display:inline-block;padding:8px 0}
+h1{font-size:clamp(24px,5vw,34px);line-height:1.33;margin:.35em 0 .8em}
+li{border-bottom:1px solid #324d5c}ul{list-style:none;padding:0}li a{width:100%;padding:13px 0}
+section{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:16px 0}
+button,select{font:inherit;border:1px solid #446178;background:#152f40;color:inherit;border-radius:12px;min-width:0;max-width:100%;padding:12px;cursor:pointer}
+button[aria-pressed="true"]{color:#0c1c26;background:var(--accent);border-color:var(--accent)}
+#b[aria-pressed="true"]{background:#fbd27a;border-color:#fbd27a}
+strong{font-size:34px;display:block}span{display:block;font-size:14px}p{color:#bccee0;font-size:14px}
+input{display:block;width:100%;accent-color:var(--accent);margin:20px 0}
+output{font-variant-numeric:tabular-nums}#switch{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:9px}
+</style>
+<body><main>
+<small id="bars"></small><h1 id="part"></h1>
+<div id="switch"><label for="gain">音量の基準</label><select id="gain"><option value="match">実効音量をそろえる</option><option value="keep">元の音量比を保つ</option></select></div>
+<section>
+<button id="a" aria-pressed="true"><strong>A</strong><span id="sa"></span><span id="ra"></span></button>
+<button id="b" aria-pressed="false"><strong>B</strong><span id="sb"></span><span id="rb"></span></button>
+</section>
+<input type="range" id="seek" min="0" step=".001" value="0" aria-label="再生位置">
+<output id="clock"></output>
+<section><button id="play">再生</button><button id="reset">冒頭に戻る</button></section>
+<p id="msg" role="status"></p><a href="index.html">パート一覧に戻る</a>
+</main>
+<script>
+'use strict'
+const cfg=/*DATA*/, $=id=>document.getElementById(id)
+const stages={dry:'加工前',direct:'直接音',return:'空間系の戻り',final:'完成音'}
+$('part').textContent=cfg.title
+$('bars').textContent='LISTEN　/　第'+cfg.bars+'小節'
+const duration=cfg.frames/cfg.rate
+$('seek').max=duration
+if(!cfg.measured){$('gain').value='keep';$('gain').disabled=true}
+for(const [i,key] of ['a','b'].entries()){
+ $('s'+key).textContent=stages[cfg.stages[i]]
+ $('r'+key).textContent=cfg.levels[i].toFixed(1)+' dBFS'
+}
+$('msg').textContent=(cfg.measured?'':'片側が無音に近いため補正はありません。')+
+ '切替は同じ位置で行い、区間を繰り返します。表示値は指定小節の補正前の実効音量です。'+
+ ' 比較範囲　'+(cfg.start/cfg.rate).toFixed(2)+' 〜 '+(cfg.end/cfg.rate).toFixed(2)+' 秒'
+let ctx,clips,active=0,playing=false,offset=0,started=0,nodes=[],animation=0,drag=false
+function choose(i){
+ active=i
+ $('a').setAttribute('aria-pressed',String(!i));$('b').setAttribute('aria-pressed',String(!!i))
+ for(const [j,{gain}] of nodes.entries()){
+  const now=ctx.currentTime,v=gain.gain
+  v.cancelScheduledValues(now);v.setValueAtTime(v.value,now)
+  v.linearRampToValueAtTime(i===j?($('gain').value==='match'?cfg.match[j]:1):0,now+.012)
+ }
+}
+function position(){
+ return playing?(offset+Math.max(0,ctx.currentTime-started))%duration:offset
+}
+function draw(){
+ const t=position()
+ if(!drag)$('seek').value=t
+ $('clock').textContent=t.toFixed(2)+' / '+duration.toFixed(2)+' 秒'
+ if(playing)animation=requestAnimationFrame(draw)
+}
+function stop(){
+ cancelAnimationFrame(animation);offset=position();playing=false
+ for(const {source,gain} of nodes){source.stop();source.disconnect();gain.disconnect()}
+ nodes=[];$('play').textContent='再生'
+}
+function start(){
+ nodes=clips.map(clip=>{
+  const source=ctx.createBufferSource(),gain=ctx.createGain()
+  source.buffer=clip;source.loop=true;gain.gain.value=0
+  source.connect(gain);gain.connect(ctx.destination)
+  return {source,gain}
+ })
+ choose(active)
+ started=ctx.currentTime+.01
+ for(const n of nodes)n.source.start(started,offset)
+ playing=true;$('play').textContent='一時停止';draw()
+}
+function seek(t){
+ const run=playing
+ stop();offset=Math.min(t,duration-1/cfg.rate)
+ if(run)start();else draw()
+}
+$('play').onclick=async()=>{
+ if(playing){stop();return}
+ $('play').disabled=true
+ try{
+  ctx??=new AudioContext({sampleRate:cfg.rate})
+  await ctx.resume()
+  clips??=await Promise.all(cfg.sources.map(s=>ctx.decodeAudioData(Uint8Array.from(atob(s),v=>v.charCodeAt(0)).buffer)))
+  start()
+ }catch(e){$('msg').textContent='音声を開けませんでした。FLACのデコードに対応したブラウザーで開いてください。'}
+ finally{$('play').disabled=false}
+}
+$('a').onclick=()=>choose(0);$('b').onclick=()=>choose(1)
+$('gain').onchange=()=>choose(active);$('reset').onclick=()=>seek(0)
+$('seek').oninput=()=>{drag=true}
+$('seek').onchange=()=>{drag=false;seek(+$('seek').value)}
+draw()
+</script>
+</body></html>

@@ -130,7 +130,9 @@ def directions(s, m, me, track, first):
         tag(direction, "sound", tempo=f"{m.bpm:g}")
     if first and str(m.n) in s.cfg.get("sections", {}):
         d = tag(me, "direction", placement="above")
-        tag(tag(d, "direction-type"), "rehearsal", s.cfg["sections"][str(m.n)])
+        mark = s.section_mark(m.n)
+        # A long or mixed-script rehearsal box can cross the text in a Cairo PDF.
+        tag(tag(d, "direction-type"), "rehearsal" if mark.isascii() and len(mark) <= 3 else "words", mark)
     for a, b in s.pedals[track]:
         for loc, name in ((a, "start"), (b, "stop")):
             if m.a <= loc < m.b if name == "start" else m.a < loc <= m.b:
@@ -215,10 +217,28 @@ def draw_notes(s, m, me, track, part, options, kit, lane):
                 tag(tag(n, "lyric"), "text", e.lyric)
 
 
-def xml(s, keys, path, repeat=False):
+def score_dir(laps, editions):
+    if laps == 1:
+        return "score"
+    first = min((n for n in editions if n > 1), default=2)
+    return "repeat" if laps == first else f"repeat-{laps}x"
+
+
+def repeat_count(repeat):
+    return 2 if repeat is True else int(repeat or 1)
+
+
+def xml(s, keys, path, repeat=False, cut=None):
+    count = repeat_count(repeat)
+    repeat = count > 1
     root = ET.Element("score-partwise", version="4.0")
     tag(tag(root, "work"), "work-title", s.title)
-    tag(root, "movement-title", s.title if len(keys) > 1 else s.title + " — " + s.tracks[keys[0]]["name"])
+    label = s.labels.get(Path(path).stem, s.tracks[keys[0]]["name"] if len(keys) == 1 else "")
+    tag(
+        root,
+        "movement-title",
+        s.title if not label or Path(path).stem == "ensemble" else s.title + " — " + label,
+    )
     pl = tag(root, "part-list")
     channels = iter(i for i in range(1, 17) if i != 10)
     plist = parts(s, keys)
@@ -261,11 +281,36 @@ def xml(s, keys, path, repeat=False):
                     if clef == "treble8vb":
                         tag(c, "clef-octave-change", -1)
                 prev = m.meter
-            if repeat and j == 1:
+            if repeat and j == s.repeat_from:
                 l = tag(me, "barline", location="left")
                 tag(l, "bar-style", "heavy-light")
                 tag(l, "repeat", direction="forward")
             directions(s, m, me, k, k == keys[0])
+            if k == keys[0]:
+                words = []
+                if repeat and j == s.repeat_from:
+                    words.append(f"Play {count}x")
+                if repeat and j == s.n:
+                    finish = (
+                        ("last: fade" if len(cut) < 3 or cut[2] else "last: stop")
+                        if cut
+                        else f"{count}. Fine"
+                    )
+                    words.append(f"To m. {s.repeat_from} / " + finish)
+                if cut and j == cut[0]:
+                    words.append(
+                        f"Pass {count}: end of m. {j}"
+                        if cut[1] is None
+                        else f"Pass {count} ends at beat {cut[1]:.2f}"
+                    )
+                for text in words:
+                    tag(
+                        tag(tag(me, "direction", placement="above"), "direction-type"),
+                        "words",
+                        text,
+                        font_size="10",
+                        font_weight="bold",
+                    )
             for i, lane in enumerate(lanes):
                 if i:
                     tag(tag(me, "backup"), "duration", int(m.length * DIV))
@@ -274,7 +319,7 @@ def xml(s, keys, path, repeat=False):
                 z = tag(me, "barline", location="right")
                 tag(z, "bar-style", "light-heavy")
                 if repeat:
-                    tag(z, "repeat", direction="backward")
+                    tag(z, "repeat", direction="backward", times=count)
     ET.indent(root)
     Path(path).write_bytes(
         b'<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="utf-8") + b"\n"
@@ -311,24 +356,24 @@ def midi(s, keys, path, laps=1):
     def ticks(x):
         return int((s.pick + x) * PPQ)
 
-    stop = ticks(laps * s.end)
+    stop = ticks(s.end + (laps - 1) * s.loop_q)
     channels = iter(i for i in range(16) if i != 9)
     tracks = []
     timing = [(0, -1, meta(3, s.title.encode()))]
     lastm = lastb = None
     for lap in range(laps):
         for j in s.order:
-            if lap and j == 0:
+            if lap and j < s.repeat_from:
                 continue
             m = s.bars[j]
-            pos = ticks(lap * s.end + m.a)
+            pos = ticks(lap * s.loop_q + m.a)
             if m.bpm != lastb:
                 timing.append((pos, 0, meta(81, round(60000000 / m.bpm).to_bytes(3, "big"))))
                 lastb = m.bpm
             if m.meter != lastm:
                 timing.append((pos, 1, meta(88, bytes([m.beats, int(math.log2(m.unit)), 24, 8]))))
                 lastm = m.meter
-            if j == 1:
+            if j == (s.repeat_from if lap else 1):
                 timing.append((pos, 2, meta(6, f"Pass {lap + 1}".encode())))
     tracks.append(miditrack(timing, stop))
     for k in keys:
@@ -342,25 +387,44 @@ def midi(s, keys, path, laps=1):
         for lap in range(laps):
 
             def at(q0):
-                return ticks(q0 + s.end * lap)
+                return ticks(q0 + s.loop_q * lap)
 
             for r in s.parts[k]:
-                if lap and not r.bar:
+                if lap and r.bar < s.repeat_from:
                     continue
                 events.append((at(r.a), 4, bytes([144 + c, r.midi, r.vel])))
                 events.append((at(r.b), 0, bytes([128 + c, r.midi, 0])))
                 if r.lyric:
                     events.append((at(r.a), 3, meta(5, r.lyric.encode())))
             for a, b in s.pedals[k]:
-                if lap and b <= 0:
+                if lap and b <= s.return_q:
                     continue
-                events.append((at(max(a, 0) if lap else a), 2, bytes([176 + c, 64, 127])))
+                events.append((at(max(a, s.return_q) if lap else a), 2, bytes([176 + c, 64, 127])))
                 events.append((at(b), 1, bytes([176 + c, 64, 0])))
         tracks.append(miditrack(events, stop))
     Path(path).write_bytes(b"MThd" + struct.pack(">LHHH", 6, 1, len(tracks), PPQ) + b"".join(tracks))
 
 
-def pages(file, width=2100, height=2970):
+def direction_spacing(svg):
+    """Keep generated numbers clear of direction text. Notes and timing anchors stay in place."""
+    directions = [
+        (int(x), int(y)) for x, y in re.findall(r'class="dir">\s*<text x="(-?\d+)" y="(-?\d+)"', svg)
+    ]
+
+    def move_number(m):
+        x, y = int(m[2]), int(m[3])
+        if x > 1150 and any(0 <= dx - x < 490 and abs(dy - y) < 380 for dx, dy in directions):
+            return m[1] + f'{x}" y="{y}" text-anchor="end"'
+        return m[0]
+
+    return re.sub(
+        r'(class="mNum autogenerated">\s*<text x=")(-?\d+)" y="(-?\d+)" text-anchor="middle"',
+        move_number,
+        svg,
+    )
+
+
+def pages(file, width=2100, height=2970, screen=None):
     import verovio
 
     tk = verovio.toolkit()
@@ -383,30 +447,53 @@ def pages(file, width=2100, height=2970):
             "mnumInterval": 1,
         }
     )
-    check(tk.loadFile(str(file)) and tk.getPageCount(), f"cannot engrave {file.name}")
+    if screen:
+        tree, staff_gap = screen
+        tk.setOptions(
+            {
+                "breaks": "encoded",
+                "spacingStaff": staff_gap,
+                "minLastJustification": 0.0,
+                "spacingLinear": 0.27,
+                "spacingNonLinear": 0.64,
+            }
+        )
+        loaded = tk.loadData(ET.tostring(tree, encoding="unicode"))
+    else:
+        loaded = tk.loadFile(str(file))
+    check(loaded and tk.getPageCount(), f"cannot engrave {file.name}")
     for j in range(1, tk.getPageCount() + 1):
-        svg = tk.renderToSVG(j)
+        svg = direction_spacing(tk.renderToSVG(j))
         # Cairo does not load the web font embedded by Verovio. Use a real quarter glyph.
         svg = svg.replace(
             '<tspan font-family="Leipzig" font-size="720px">\ueca5</tspan>',
             '<tspan font-family="DejaVu Sans" font-size="485px">♩</tspan>',
         )
+        if Path("/System/Library/Fonts/Supplemental/Arial Unicode.ttf").is_file():
+            svg = svg.replace(
+                'font-family="DejaVu Sans" font-size="485px">♩',
+                'font-family="Arial Unicode MS" font-size="485px">♩',
+            )
         # Cairo's toy text backend chooses the first family only.
         svg = re.sub(
             r'<tspan (font-size="[^"]+")>([^<>]*[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7ff][^<>]*)</tspan>',
             r'<tspan font-family="Noto Serif CJK JP" \1>\2</tspan>',
             svg,
         )
+        if Path("/System/Library/Fonts/ヒラギノ角ゴシック W5.ttc").is_file():
+            svg = svg.replace('font-family="Noto Serif CJK JP"', 'font-family="Hiragino Sans"')
         yield svg.replace(
             'font-family="Times, serif"', 'font-family="DejaVu Serif, Noto Serif CJK JP, serif"'
         )
 
 
 def pdf(s, keys, file, out, repeat=False):
-    import cairosvg, fitz
+    import cairosvg, pymupdf as fitz
 
     doc = fitz.open()
-    title = s.title if len(keys) > 1 else s.title + " / " + s.tracks[keys[0]]["name"]
+    title = (
+        s.title if Path(file).stem == "ensemble" else s.title + " / " + s.labels.get(Path(file).stem, "")
+    )
     for n, svg in enumerate(pages(file), 1):
         page = doc.new_page(width=595.28, height=841.89)
         content = cairosvg.svg2pdf(bytestring=svg.encode())
@@ -426,7 +513,7 @@ def pdf(s, keys, file, out, repeat=False):
         )
         page.insert_text(
             (484, 40),
-            "REPEAT" if repeat else "ONE PASS",
+            f"m.{s.repeat_from}   × {repeat_count(repeat)}" if repeat else "ONE PASS",
             fontsize=9,
             fontname="hebo",
             color=(0.045, 0.37, 0.37),
@@ -448,8 +535,8 @@ def pdf(s, keys, file, out, repeat=False):
 
 def scores(s, dest, repeat, pdf_enabled=True):
     dest.mkdir(parents=True, exist_ok=True)
-    for name in ["ensemble", *s.tracks]:
-        keys = list(s.tracks) if name == "ensemble" else [name]
+    for name in s.labels:
+        keys = s.members(name)
         path = dest / (name + ".musicxml")
         xml(s, keys, path, repeat)
         if pdf_enabled:

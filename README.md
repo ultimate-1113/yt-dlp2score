@@ -5,7 +5,7 @@
 ## 導入
 
 1. ZIPを展開する。`yt-dlp2score/SKILL.md` が直下にあるフォルダーを1個単位で扱う。
-2. 個人用は `~/.agents/skills/yt-dlp2score/`、リポジトリ用は `.agents/skills/yt-dlp2score/` に置く。すでに同名のフォルダーがあれば差分を確認する。環境によっては新規セッションの開始後に認識される。
+2. 個人用は既に認識されている `~/.codex/skills/yt-dlp2score/` または `~/.agents/skills/yt-dlp2score/` の一方、リポジトリ用は `.agents/skills/yt-dlp2score/` に置く。すでに同名のフォルダーがあれば差分を確認する。環境によっては新規セッションの開始後に認識される。
 3. Codex では `$yt-dlp2score この録音を全パートで採譜し、独立した音源で合奏と練習動画を作って` のように呼び出す。登録しなくても以下のコマンドは単独で使える。
 
 Python 3.11 以降、Cairo、libsndfile、FFmpeg と ffprobe を使用。動画では libx264 と AAC、日本語表示には Noto Serif CJK JP、Noto Sans CJK JP と DejaVu Sans を用意する。環境によっては `Y2S_FONT` に日本語フォントのパスを指定する。SoundFont には libfluidsynth、歌声には `onnxruntime` が別途必要。取得済みのファイルだけを調査する場合、yt-dlp の通信は発生しない。
@@ -19,9 +19,10 @@ python3 -m venv "$W/venv"
 python -m pip install -r "$S/requirements.txt"
 python "$S/scripts/scoreflow.py" doctor
 python -m unittest discover -s "$S/tests" -v
-python "$S/scripts/scoreflow.py" build "$S/examples/mini" --out "$W/study" --video all --laps 1,2 --width 960 --fps 24
-python "$S/scripts/scoreflow.py" check "$W/study"
+python "$S/scripts/scoreflow.py" build "$S/examples/mini" --out "$W/study" --video all --laps 1,2 --width 960 --fps 24 --mp3
+python "$S/scripts/scoreflow.py" check "$W/study" --rebuild
 python "$S/scripts/scoreflow.py" pack "$W/study" "$W/study.zip"
+python "$S/scripts/scoreflow.py" pack "$W/study" "$W/practice.zip" --layout practice
 # Node.js がある場合に再生位置の状態遷移も検査する
 node "$S/tests/player.mjs" "$W/study"
 ```
@@ -38,7 +39,9 @@ node "$S/tests/player.mjs" "$W/study"
 | `references/transcribe.md` | 取得、反復検出、声部分析、小節別比較 |
 | `references/effects.md` | エフェクト検出、再演と差が続く区間、変化量の照合、楽器別の設定 |
 | `references/voices.md` | 独立音源、モデル利用、歌詞の推定 |
-| `references/delivery.md` | 動画、配布物、シークと検証、既知の制約 |
+| [音質の検査](references/listening.md) | 周波数別の比較、A/B試聴、残響、クリップ、別プロセスでの再生成 |
+| [演奏画面](references/screen.md) | 音量計、先読み、反復、縦横の配置、音声を保った画面変更 |
+| [出力と検査](references/delivery.md) | 標準版と日本語の練習用ZIP、シークと検証、既知の制約 |
 | `examples/mini` | 曲の入力例。外部音源は不要 |
 | `tests` | オフラインの回帰テスト |
 

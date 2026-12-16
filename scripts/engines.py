@@ -8,7 +8,7 @@ from scipy import signal as ss
 from functools import lru_cache
 import hashlib, math, os
 from pathlib import Path
-from song import RATE, check, load, bounded, rows, replace
+from song import RATE, check, load, bounded, rows, replace, sha
 from notation import XHEAD
 
 
@@ -35,7 +35,9 @@ def control_map(s, k):
         name = line["id"]
         check(name in s.byid and s.byid[name].track == k, f"bad control ID {name}")
         r = s.byid[name]
-        sec = bounded(line["offset_s"], 0, s.seconds(r.b) - s.seconds(r.a) + 0.00005, "control outside note")
+        sec = bounded(
+            line["offset_s"], 0, s.seconds(r.b) - s.seconds(r.a) + 0.00005, "control outside note"
+        )
         cents = bounded(line["cents"], -300, 300, "pitch bend greater than 300 cents")
         gain = bounded(line["db"], -24, 12, "expression beyond control limits")
         points = controls.setdefault(name, [])
@@ -50,6 +52,10 @@ class Bank:
         self.spoken = {}
         self.credits = []
         self.used = {}
+        self.files = {}
+        self.choices = {}
+        self.rounds = {}
+        self.voices = {}
         if folder:
             self.base = Path(folder).expanduser().resolve()
             self.entries = load(self.file("bank.json"))
@@ -63,6 +69,8 @@ class Bank:
             and not Path(n).is_absolute(),
             f"unapproved bank path {n}",
         )
+        if p.is_file() and p not in self.files:
+            self.files[p] = sha(p)
         return p
 
     def entry(self, t):
@@ -83,9 +91,10 @@ class Bank:
         if t["bank"] not in self.spoken:
             from chiaki import SingingVoice
 
-            self.spoken[t["bank"]] = SingingVoice(
-                self.file(obj["file"]), threads=int(os.getenv("Y2S_THREADS", "2"))
-            )
+            root = self.file(obj["file"])
+            for name in SingingVoice.inputs:
+                self.file(root.relative_to(self.base) / name)
+            self.spoken[t["bank"]] = SingingVoice(root, threads=int(os.getenv("Y2S_THREADS", "2")))
             self.credits.append("Vocal: CHiAKi (DiffSinger)")
         return self.spoken[t["bank"]]
 
@@ -99,6 +108,46 @@ class Bank:
         x, rate = sf.read(p, always_2d=True, dtype="float32")
         check(len(x) > 8 and np.isfinite(x).all(), "unusable instrument")
         return peak(x.mean(1)), rate
+
+    @lru_cache(12)
+    def filtered(self, file, cutoff):
+        x, _ = self.source(file)
+        if cutoff >= 1:
+            return x
+        # A symmetric lowpass avoids shifting the attack. Resample positions remain in source frames.
+        taps = ss.firwin(129, max(0.002, 0.965 * cutoff), window=("kaiser", 9.0))
+        return ss.oaconvolve(x, taps.astype("f"), mode="same")
+
+    def choice(self, choices, r):
+        if r.id not in self.choices:
+            rank = lambda e: (e.get("art", "") != r.art, abs(int(e["midi"]) - r.midi))
+            best = min(choices, key=rank)
+            equivalents = [
+                e for e in choices if all(e.get(a) == best.get(a) for a in ("midi", "art", "lo", "hi"))
+            ]
+            key = (r.track, tuple(e["file"] for e in equivalents))
+            i = self.rounds.get(key, 0)
+            self.rounds[key] = i + 1
+            self.choices[r.id] = equivalents[i % len(equivalents)]
+        return self.choices[r.id]
+
+    def report(self, s):
+        return {
+            "files": [
+                {"index": i, "type": p.suffix.lower(), "sha256": h}
+                for i, (p, h) in enumerate(self.files.items())
+            ],
+            "models": self.used,
+            "samples": {
+                n: {
+                    "key": int(e["midi"]),
+                    "shift": s.byid[n].midi - int(e["midi"]),
+                    "tune_cents": float(e.get("tune_cents", 0)),
+                    "sha256": self.files[(self.base / e["file"]).resolve()],
+                }
+                for n, e in self.choices.items()
+            },
+        }
 
 
 def curve(controls, note, t, i):
@@ -118,18 +167,30 @@ def sample(bank, track, r, t, ratio, kit):
         and i.get("art", "") in ("", r.art)
     ]
     check(choices, f"no sample: {r.track} / {r.midi} / {r.vel}")
-    entry = min(choices, key=lambda i: (i.get("art", "") != r.art, abs(int(i["midi"]) - r.midi)))
+    entry = bank.choice(choices, r)
     x, sr = bank.source(entry["file"])
     # Interpolate at the instantaneous playback speed, including the optional pitch contour.
     step = 2 ** ((r.midi - int(entry["midi"]) + float(entry.get("tune_cents", 0)) * 0.01) / 12) * sr / RATE
-    pos = np.cumsum(np.broadcast_to(ratio, (len(t),))) * step
-    pos = pos - pos[0] + int(entry.get("trim", 0))
+    trim = int(entry.get("trim", 0))
+    check(0 <= trim < len(x), "sample trim outside source")
+    speeds = np.broadcast_to(ratio, (len(t),)) * step
+    pos = np.cumsum(speeds) - speeds + trim
+    x = bank.filtered(entry["file"], round(min(1.0, 1.0 / speeds.max()), 5))
+    index = np.floor(pos).astype(np.int64)
+    frac = pos - index
+
+    def tap(shift):
+        p = index + shift
+        if "loop" in entry:
+            p = np.where((p >= b) | ((pos >= b) & (p < a)), a + (p - a) % (b - a), p)
+        return np.where((p >= 0) & (p < len(x)), x[p.clip(0, len(x) - 1)], 0.0)
+
     if "loop" in entry:
         a, b = map(int, entry["loop"])
         check(0 <= a < b <= len(x) and b - a > 32, "invalid loop in sample frames")
         # Bank loop endpoints should already match in level and phase.
-        pos = np.where(pos >= b, a + (pos - b) % (b - a), pos)
-    data = np.interp(pos, np.arange(len(x)), x, left=0, right=0)
+    p, v, w, z = (tap(d) for d in (-1, 0, 1, 2))
+    data = v + 0.5 * frac * (w - p + frac * (2 * p - 5 * v + 4 * w - z + frac * (3 * (v - w) + z - p)))
     return data * env(len(t), float(entry.get("attack", 0.002)), float(entry.get("release", 0.044)))
 
 
@@ -182,17 +243,42 @@ def drum(r, t):
         d = 58 if k in (42, 44) else 10 if k == 46 else 4
         data = 0.21 * (noise(6300) + 0.25 * tone(7103, 9, 45)) * np.exp(-t * d)
     else:
-        data = 0.74 * tone(84 * 2 ** ((k - 41) / 14.0), 65, 43) * np.exp(-t * 9) + 0.23 * z * np.exp(-t * 35)
+        data = 0.74 * tone(84 * 2 ** ((k - 41) / 14.0), 65, 43) * np.exp(-t * 9) + 0.23 * z * np.exp(
+            -t * 35
+        )
     return data * env(len(t), 0.0007, 0.013)
 
 
+def release_frames(s, k, r):
+    if s.gated(k):
+        return 0
+    t = s.tracks[k]
+    if "release_ms" in t:
+        ms = float(t["release_ms"])
+    elif r.art == "staccato":
+        ms = 16
+    elif s.kit(k):
+        ms = 580 if r.midi in XHEAD and r.midi not in (42, 44) else 85
+    else:
+        ms = {"keys": 100, "bass": 55, "strings": 115, "pad": 210, "bell": 320}.get(t.get("wave"), 65)
+    return round(ms * RATE / 1000)
+
+
 def per_note(bank, s, k, track, notes, controls, out, offset):
+    # A closed hat can choke an open one. Re-striking the same key damps its prior release.
+    next_at, stop = {}, {}
+    for r in reversed(notes):
+        key = "hat" if s.kit(k) and r.midi in (42, 44, 46) else r.midi
+        stop[r.id] = next_at.get(key, len(out))
+        next_at[key] = offset + s.sample(r.a)
     for r in notes:
         a = offset + s.sample(r.a)
         b = offset + s.sample(r.hold)
         count = b - a
         if r.art == "staccato" and r.hold == r.b:
             count = max(1, round(count * 0.56))
+        held = count
+        count = min(count + release_frames(s, k, r), stop[r.id] - a, len(out) - a)
         t = np.arange(count, dtype=float) / RATE
         ratio = 2 ** (curve(controls, r, t, 1) / 1200.0)
         if track["kind"] == "drums":
@@ -205,8 +291,11 @@ def per_note(bank, s, k, track, notes, controls, out, offset):
             stride = max(1, round(60 * RATE / s.bars[r.bar].bpm / 8))
             y = sum(
                 np.pad(drum(replace(r, id=r.id + "_" + str(i)), t[: count - i]), (i, 0))
-                for i in range(0, count, stride)
+                for i in range(0, min(count, held), stride)
             )
+        if count > held:
+            # Continue the oscillator / sample phase through note-off, then lose energy smoothly.
+            y[held:] *= np.cos(np.linspace(0, np.pi / 2, count - held)) ** 2
         amp = (r.vel / 100.0) ** 1.28 * 10 ** (curve(controls, r, t, 2) / 20)
         out[a : a + count] += y * amp * 0.34
 
@@ -257,21 +346,33 @@ def sing(bank, s, k, track, notes, controls, out, offset):
                 (r.vel / 100) ** 1.1 * 10 ** (np.broadcast_to(curve(controls, r, u, 2), u.shape) / 20)
             )
         f0 = lambda t: np.interp(t, times, pitch)
-        params = {key: float(track[key]) for key in ["sex", "force", "air", "rate", "depth"] if key in track}
-        voice = sing_phrase(
-            v,
-            n / RATE,
-            phones,
-            f0,
-            shift=bounded(track.get("shift", 0), 0, 10, "invalid shift"),
-            lang=lang,
-            steps=int(bounded(track.get("steps", 20), 2, 100, "steps")),
-            **params,
-        )
+        params = {
+            key: float(track[key]) for key in ["sex", "force", "air", "rate", "depth"] if key in track
+        }
+        before = 0 if s.gated(k) else round(float(track.get("preutter_ms", 22)) * RATE / 1000)
+        after = 0 if s.gated(k) else round(float(track.get("postutter_ms", 55)) * RATE / 1000)
+        lo = max(0, offset + start - before)
+        hi = min(len(out), offset + start + n + after)
+        key = tuple(r.id for r in group)
+        if key not in bank.voices:
+            bank.voices[key] = sing_phrase(
+                v,
+                n / RATE,
+                phones,
+                f0,
+                pre=before,
+                post=after,
+                shift=bounded(track.get("shift", 0), 0, 10, "invalid shift"),
+                lang=lang,
+                steps=int(bounded(track.get("steps", 20), 2, 100, "steps")),
+                **params,
+            )
+        voice = bank.voices[key]
         check(np.max(abs(voice)) > 1e-6, f"silent voice at {group[0].id}")
         # Retain the dynamics of the model and the note plan. Do not normalize each syllable.
-        mono = samples(n, voice) * env(n, 0.006, 0.025) * np.interp(np.arange(n) / RATE, times, levels)
-        out[offset + start : offset + start + n] += mono
+        skip = lo - (offset + start - before)
+        mono = samples(hi - lo, voice[skip:]) * env(hi - lo, 0.004, 0.012)
+        out[lo:hi] += mono * np.interp((np.arange(lo, hi) - offset - start) / RATE, times, levels)
 
 
 def fluidsynth(bank, s, k, track, notes, out, offset):
@@ -323,9 +424,10 @@ def fluidsynth(bank, s, k, track, notes, out, offset):
             timeline.extend([(a, 1, r.midi, r.vel), (b, 0, r.midi, 0)])
         at = 0
         active = 0
+        timeline.append((len(out), 2, 0, 0))
         for t, action, num, vel in sorted(timeline):
             if t > at:
-                if active:
+                if active or not s.gated(k):
                     y = np.empty((t - at, 2), "f")
                     check(
                         write(synth, t - at, y.ctypes.data, 0, 2, y.ctypes.data, 1, 2) == 0,
@@ -335,6 +437,8 @@ def fluidsynth(bank, s, k, track, notes, out, offset):
                 else:
                     silence(synth, channel)
                 at = t
+            if action == 2:
+                break
             if action:
                 check(on(synth, channel, num, vel) == 0, f"missing note {num}")
                 active += 1
@@ -347,12 +451,14 @@ def fluidsynth(bank, s, k, track, notes, out, offset):
         fn("delete_fluid_settings", V, P)(settings)
 
 
-def play(s, k, bank):
+def play(s, k, bank, repeat=False):
     t = s.tracks[k]
-    notes = s.parts[k]
+    notes = [r for r in s.parts[k] if not repeat or r.bar >= s.repeat_from]
     offset = s.lead(False)
     n = offset + s.cycle() + s.tail_frames()
     out = np.zeros(n, "f")
+    if not notes:
+        return out
     c = control_map(s, k)
     if t["kind"] == "sf2":
         check(not c, "per-note curves require sample, synth or voice")

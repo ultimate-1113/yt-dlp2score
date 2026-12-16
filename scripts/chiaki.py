@@ -32,6 +32,18 @@ def read(p):
 
 
 class SingingVoice:
+    inputs = (
+        "files/linguistic-variance.onnx",
+        "files/variance.onnx",
+        "files/acoustic.onnx",
+        "dsvocoder/chiaki_vocoder_2026.12.1.onnx",
+        "files/phonemes.json",
+        "files/phonemes-variance.json",
+        "files/languages.json",
+        "dsvariance/embeds/chiaki.emb",
+        "embeds/chiaki.emb",
+    )
+
     def __init__(self, base, threads=3):
         self.home = Path(base)
         root = self.home
@@ -93,14 +105,14 @@ class SingingVoice:
         return waveform
 
 
-def sing_phrase(voice, duration, phonemes, pitch, shift=4, lang="it", steps=20, **style):
+def sing_phrase(voice, duration, phonemes, pitch, shift=4, lang="it", steps=20, pre=0, post=0, **style):
     """All phonemes are scheduled *inside* the owning note. SP fills spare frames.
     Acoustically high registers can be voiced slightly lower and transposed back.
     Stretch the rendered time by exactly the inverse amount before resampling.
     """
     factor = 2 ** (shift / 12.0)
-    left = 24
-    right = 23
+    left = max(24, int(np.ceil(pre / 48000 * factor / PERIOD)) + 2)
+    right = max(23, int(np.ceil(post / 48000 * factor / PERIOD)) + 2)
     center = round(duration * factor / PERIOD)
     frames = center + left + right
     t = (np.arange(frames) + 0.5 - left) * PERIOD / factor
@@ -121,10 +133,10 @@ def sing_phrase(voice, duration, phonemes, pitch, shift=4, lang="it", steps=20, 
     raw = voice.render(ph, ds, keys, steps=steps, **style)
     samples = round(duration * 48000)
     # Resample once, preserving the exact start of the score and correcting
-    # for a fractional last frame. Trim the model's silent boundary frames.
+    # for a fractional last frame. Keep requested consonant/breath margins from this take.
     from fractions import Fraction
 
     ratio = Fraction(48000 / (NATIVE * factor)).limit_denominator(2048)
     pitched = resample_poly(raw, ratio.numerator, ratio.denominator, window=("kaiser", 10))
     offset = round(left * HOP * float(ratio))
-    return pitched[offset : offset + samples].astype("f")
+    return pitched[offset - pre : offset + samples + post].astype("f")

@@ -1,7 +1,8 @@
 """Master an ensemble and isolated channels at one gain. Clicks never enter the clean stems."""
 
-import math
-from song import RATE, check, Q, table, bounded
+import math, tempfile
+from pathlib import Path
+from song import RATE, check, Q, table, bounded, save
 from engines import Bank, play, env
 import numpy as np
 from scipy import signal as ss
@@ -106,7 +107,7 @@ def wet_taps(s, k, raw, waves):
         waves[onset:stop, 1] += part * math.sin(a)
 
 
-def fx(s, k, raw, spans):
+def fx(s, k, raw, spans, panels=None):
     t = s.tracks[k]
     n = len(raw)
 
@@ -146,6 +147,9 @@ def fx(s, k, raw, spans):
     dt = round(RATE * bounded(t.get("delay_s", 0.252), 0.02, 3, "invalid delay"))
     rng = np.random.default_rng(917)
     out = np.empty((n, 2), "f")
+    if panels is not None:
+        panels["dry"] = np.column_stack((raw * np.cos(pan), raw * np.sin(pan))).astype("f")
+        panels["direct"] = np.empty_like(out)
     delay_mix = params("comb_mix", 0)
     moving = np.max(delay_mix) > 0
     if moving:
@@ -161,6 +165,8 @@ def fx(s, k, raw, spans):
             lag = center + depth * np.sin(2 * np.pi * (indices / RATE * speed + i * 0.24))
             shifted = np.interp(indices - np.maximum(0.2, lag) * RATE / 1000.0, indices, y, left=0, right=0)
             z += delay_mix * shifted * 0.7071
+        if panels is not None:
+            panels["direct"][:, i] = z
         if np.max(room) > 0:
             z += room * reverb(y, time, rng) * 0.68
         if np.max(delay) > 0:
@@ -168,14 +174,25 @@ def fx(s, k, raw, spans):
         out[:, i] = z
     wet_taps(s, k, y, out)
     image = params("width", 1)
-    if np.any(np.asarray(image) != 1):
-        m = 0.5 * (out[:, 0] + out[:, 1])
-        side = image * 0.5 * (out[:, 0] - out[:, 1])
-        out[:, 0] = m + side
-        out[:, 1] = m - side
-    out *= np.asarray(gain).reshape((-1, 1))
-    # A full rest is always digital zero, including the wet return.
-    smooth_gate(out, spans)
+    for buf in [out, *(panels or {}).values()]:
+        if np.any(np.asarray(image) != 1) and (panels is None or buf is not panels["dry"]):
+            m = 0.5 * (buf[:, 0] + buf[:, 1])
+            side = image * 0.5 * (buf[:, 0] - buf[:, 1])
+            buf[:, 0], buf[:, 1] = m + side, m - side
+        buf *= np.asarray(gain).reshape((-1, 1))
+        if s.gated(k):
+            smooth_gate(buf, spans)
+        elif not spans:
+            buf[:] = 0
+        else:
+            # FFT convolution can leak numerical dust before the first source sample.
+            pre = round(float(t.get("preutter_ms", 22)) * RATE / 1000) if t["kind"] == "chiaki" else 0
+            buf[: max(0, spans[0][0] - pre)] = 0
+            fade = min(len(buf), round(0.035 * RATE), max(96, s.tail_frames() // 2))
+            buf[-fade:] *= np.cos(np.linspace(0, np.pi / 2, fade))[:, None] ** 2
+            buf[-1] = 0
+    if panels is not None:
+        panels["return"] = out - panels["direct"]
     return out
 
 
@@ -187,45 +204,150 @@ def truepeak(x):
     return value
 
 
-def master(s, folder, bankdir=None):
+PCM = 1 << 23
+
+
+def read_pcm(path):
+    x, rate = sf.read(path, always_2d=True, dtype="int32")
+    check(rate == RATE and x.shape[1] == 2 and sf.info(path).subtype == "PCM_24", "expected stereo PCM24")
+    return x >> 8
+
+
+def pcm_block(x):
+    check(x.min(initial=0) >= -PCM and x.max(initial=0) < PCM, "24-bit mix overflow")
+    return x.astype("int32") << 8
+
+
+def chain(s, first, loop, laps, video=False):
+    """Overlap-add post-effect tails. A return never replays the introduction's ringing notes."""
+    lead, end = s.lead(False), len(first) - s.tail_frames()
+    period = s.period()
+    check(end == lead + s.cycle() and len(loop) == period + s.tail_frames(), "bad loop material")
+    pad = s.lead(video) - lead
+    if pad:
+        yield np.zeros((pad, 2), first.dtype)
+    yield first[:end]
+    trail = first[end:]
+    for _ in range(1, laps):
+        body = loop.copy()
+        body[: len(trail)] += trail
+        yield body[:period]
+        trail = body[period:]
+    if len(trail):
+        yield trail
+
+
+def worst_peak(s, first, loop):
+    # After this many periods even the longest tail has settled to an identical overlap.
+    n = 2 + math.ceil(s.tail_frames() / s.period())
+    p = max(truepeak(first), truepeak(loop))
+    prior = None
+    for piece in chain(s, first, loop, n):
+        if prior is not None:
+            p = max(p, truepeak(np.concatenate((prior, piece[: s.tail_frames() + 128]))))
+        prior = piece[-128:]
+    return p
+
+
+def master(s, folder, bankdir=None, diagnostics=False):
     folder.mkdir(parents=True, exist_ok=True)
+    (folder / "loop").mkdir(exist_ok=True)
     bank = Bank(bankdir)
     if bankdir:
         check(not bank.base.is_relative_to(s.root / "analysis"), "use a distinct, vetted bank")
-    mat = {}
-    pks = {}
-    masks = {}
-    report = []
-    for k in s.tracks:
-        masks[k] = active(s, s.parts[k])
-        mat[k] = fx(s, k, play(s, k, bank), masks[k])
-        pks[k] = truepeak(mat[k])
-        check(pks[k] > 1.0e-6 or not s.parts[k], f"silent {k}")
-    mat["ensemble"] = np.sum(list(mat.values()), axis=0, dtype="d")
-    masks["ensemble"] = active(s, s.notes)
-    pks["ensemble"] = truepeak(mat["ensemble"])
-    goal = bounded(s.cfg.get("target_peak_dbtp", -1.8), -24, -1, "target_peak_dbtp")
-    check(pks["ensemble"] > 1.0e-6, "silent ensemble")
-    trim = 10 ** (goal / 20) / max(pks.values())
-    for k, x in mat.items():
-        x *= trim
-        sf.write(folder / (k + ".flac"), x, RATE, subtype="PCM_24")
-        report.append(
-            [
-                k,
-                len(x),
-                round(db(pks[k] * trim), 3),
-                round(db(np.sqrt(np.mean(x * x))), 3),
-                len(masks[k]),
-                sum(b - a for a, b in gaps(masks[k], len(x))),
-            ]
-        )
+    cut = s.lead(False) + s.sample(s.return_q)
+    size = s.lead(False) + s.body_frames(1) + s.tail_frames()
+    mixes = [np.zeros((n, 2), "d") for n in (size, size - cut)]
+    pks, report = {}, []
+    # Keep RAM bounded by the length of a pass, independent of the number of staves.
+    with tempfile.TemporaryDirectory(dir=folder.parent, prefix=".layers-") as tmp:
+        tmp = Path(tmp)
+        for k, track in s.tracks.items():
+            spans = active(s, s.parts[k])
+            panels = {} if diagnostics else None
+            first = fx(s, k, play(s, k, bank), spans, panels)
+            if panels is not None:
+                for name, buf in panels.items():
+                    np.save(tmp / f"{k}.{name}", buf)
+                del panels, buf
+            if any(e.bar < s.repeat_from for e in s.parts[k]):
+                notes = [e for e in s.parts[k] if e.bar >= s.repeat_from]
+                loop = fx(s, k, play(s, k, bank, True), active(s, notes))[cut:].copy()
+            else:
+                loop = first[cut:].copy()
+            bank.voices.clear()
+            for idx, buf in enumerate((first, loop)):
+                mixes[idx] += buf
+                np.save(tmp / f"{k}.{idx}", buf)
+            pks[k] = worst_peak(s, first, loop)
+            check(np.isfinite(pks[k]) and (pks[k] > 1.0e-6 or not s.parts[k]), f"silent or invalid {k}")
+            del first, loop, buf
+        for k, names in s.groups.items():
+            group = [np.zeros(x.shape, "d") for x in mixes]
+            for name in names:
+                for idx in range(2):
+                    group[idx] += np.load(tmp / f"{name}.{idx}.npy", mmap_mode="r")
+            pks[k] = worst_peak(s, *group)
+            del group
+        pks["ensemble"] = worst_peak(s, *mixes)
+        check(pks["ensemble"] > 1.0e-6, "silent ensemble")
+        goal = bounded(s.cfg.get("target_peak_dbtp", -1.8), -24, -1, "target_peak_dbtp")
+        # A single scalar for every track and pass. Never distribute an instantaneous bus gain.
+        trim = 10 ** (goal / 20) / max(pks.values())
+        sums = [np.zeros(x.shape, "int64") for x in mixes]
+        del mixes
+        for k in [*s.tracks, *s.groups, "ensemble"]:
+            for idx, dest in enumerate((folder, folder / "loop")):
+                if k == "ensemble":
+                    q = sums[idx]
+                elif k in s.groups:
+                    q = np.zeros(sums[idx].shape, "int64")
+                    for member in s.members(k):
+                        q += read_pcm(dest / (member + ".flac"))
+                else:
+                    signal = np.load(tmp / f"{k}.{idx}.npy", mmap_mode="r")
+                    q = np.rint(signal.astype("d") * (trim * PCM)).astype("int32")
+                    sums[idx] += q
+                sf.write(dest / (k + ".flac"), pcm_block(q), RATE, subtype="PCM_24")
+                if idx == 0:
+                    rms = np.sqrt(np.mean(np.square(q.astype("d")))) / PCM
+                    first_peak = truepeak(q.astype("d")) / PCM
+            runs = active(s, s.events(k))
+            report.append(
+                [
+                    k,
+                    size,
+                    round(db(pks[k] * trim), 3),
+                    round(db(rms), 3),
+                    len(runs),
+                    sum(b - a for a, b in gaps(runs, size)),
+                    trim,
+                    round(db(first_peak), 3),
+                ]
+            )
+            if diagnostics and k in s.tracks:
+                # Floating-point intermediates handle cancellations without another normalisation.
+                for name in ("dry", "direct", "return"):
+                    dest = folder.parent / "diagnostics" / name
+                    dest.mkdir(parents=True, exist_ok=True)
+                    sf.write(
+                        dest / (k + ".wav"), np.load(tmp / f"{k}.{name}.npy") * trim, RATE, subtype="FLOAT"
+                    )
     table(
         folder.parent / "levels.csv",
-        ["id", "frames", "peak_dbtp_4x", "rms_dbfs", "active_intervals", "rest_frames"],
+        [
+            "id",
+            "frames",
+            "peak_dbtp_4x",
+            "rms_dbfs",
+            "active_intervals",
+            "rest_frames",
+            "fixed_gain",
+            "first_peak_dbtp_4x",
+        ],
         report,
     )
-    # Do not copy input files, library paths or model weights into the release.
+    save(folder.parent / "sources.json", bank.report(s))
     (folder.parent / "credits.txt").write_text(
         "\n".join(dict.fromkeys([s.title, *s.cfg.get("credits", []), *bank.credits])) + "\n",
         encoding="utf-8",
@@ -234,69 +356,94 @@ def master(s, folder, bankdir=None):
 
 
 def sequences(s, laps, video=True):
-    """(pass, bar, start, stop) at exact sample boundaries, incl. one lead and no duplicated pickup."""
+    """Absolute frame positions including one count-in, a possible intro, and one terminal tail."""
     start = s.lead(video)
     if start:
         yield 0, 0, 0, start
-    for j in range(laps):
-        for i in range(1, s.n + 1):
+    for lap in range(1, laps + 1):
+        offset = start + (lap - 1) * s.period()
+        for i in s.lap_bars(lap):
             m = s.bars[i]
-            yield j + 1, i, start + s.sample(m.a), start + s.sample(m.b)
-        start += s.cycle()
+            yield lap, i, offset + s.sample(m.a), offset + s.sample(m.b)
     if s.tail_frames():
-        yield laps, -1, start, start + s.tail_frames()
+        end = start + s.body_frames(laps)
+        yield laps, -1, end, end + s.tail_frames()
 
 
 def ticks(s, k, laps):
-    # Empty denotes the aggregate. Never put a click over a sounding note or pedal.
+    # Clicks belong only to full beats with no attack, sustained note, pedal or vocal pickup.
     musical = k != "ensemble"
-    part = s.parts[k] if musical else s.notes
-    for j, b, a, stop in sequences(s, laps):
+    part = s.events(k)
+    by_lap = {}
+    for lap, b, a, stop in sequences(s, laps):
         if b < 0 or (not musical and b > 0):
             continue
-        step = s.bars[b].main if b else Q(1)
-        bar = s.bars[b] if b else s.bars[1]
-        off = bar.a if b else -s.count
-        end = bar.b if b else Q(0)
-        t = off
-        while t + step <= end:
-            if not any(e.a < t + step and e.hold > t for e in part):
-                samp = a + s.sample(t) - s.sample(off)
-                yield samp, t == off, min(s.sample(t + step) - s.sample(t), round(0.041 * RATE))
-            t += step
+        key = (lap > 1, b)
+        if key not in by_lap:
+            step = s.bars[b].main if b else Q(1)
+            off = s.bars[b].a if b else -s.count
+            end = s.bars[b].b if b else Q(0)
+            starts = []
+            t = off
+            while t + step <= end:
+                left, right = s.sample(t), s.sample(t + step)
+                if not any(
+                    (lap <= 1 or e.bar >= s.repeat_from) and e.a < t + step and e.hold > t for e in part
+                ):
+                    length = min(right - left, round(0.041 * RATE))
+                    # Keep pre-utterances intelligible. Returns can coexist with a click.
+                    if not any(
+                        (lap <= 1 or e.bar >= s.repeat_from)
+                        and s.tracks[e.track]["kind"] == "chiaki"
+                        and s.sample(e.a)
+                        - round(float(s.tracks[e.track].get("preutter_ms", 22)) * RATE / 1000)
+                        < left + length
+                        and s.sample(e.b)
+                        + round(float(s.tracks[e.track].get("postutter_ms", 55)) * RATE / 1000)
+                        > left
+                        for e in part
+                    ):
+                        starts.append((left - s.sample(off), t == off, length))
+                t += step
+            by_lap[key] = starts
+        for when, strong, length in by_lap[key]:
+            yield a + when, strong, length
+
+
+def click_wave(strong, n):
+    t = np.arange(n) / RATE
+    sound = (
+        np.sin(2 * np.pi * (1540 if strong else 1080) * t) * np.exp(-85 * t) * 0.10 * env(n, 0.0006, 0.005)
+    )
+    return np.rint(sound * PCM).astype("int32")[:, None]
+
+
+def click_chunks(chunks, schedule):
+    it = iter(schedule)
+    mark = next(it, None)
+    start = 0
+    for buf in chunks:
+        end = start + len(buf)
+        if mark is not None and mark[0] < end:
+            buf = buf.copy()
+        while mark and mark[0] < end:
+            a, strong, n = mark
+            lo, hi = max(a, start), min(a + n, end)
+            buf[lo - start : hi - start] += click_wave(strong, n)[lo - a : hi - a]
+            if hi < a + n:
+                break
+            mark = next(it, None)
+        yield buf
+        start = end
+    check(mark is None, "click outside audio")
 
 
 def write_pass(s, base, k, path, laps, video, click=False):
-    """Stream repeat bodies so even an extended duration doesn't allocate the entire song."""
-    lead = s.lead(False)
-    target = s.lead(video)
-    x, rate = sf.read(base / (k + ".flac"), always_2d=True, dtype="float32")
-    check(rate == RATE and len(x) == lead + s.cycle() + s.tail_frames(), "bad master duration")
     check(not click or video, "clicks require practice time")
     schedule = list(ticks(s, k, laps)) if click else []
-
-    def chunk(out, data, at):
-        y = data.copy()
-        for onset, strong, duration in schedule:
-            i = onset - at
-            if 0 <= i < len(y):
-                n = min(duration, len(y) - i)
-                t = np.arange(n) / RATE
-                sound = (
-                    np.sin(2 * np.pi * (1540 if strong else 1080) * t)
-                    * np.exp(-85 * t)
-                    * 0.21
-                    * env(n, 0.0006, 0.005)
-                ).astype("f")
-                check(np.max(abs(y[i : i + n])) < 2.0e-6, "click would overlap music")
-                y[i : i + n] += sound[:, None]
-        out.write(y)
-
+    first = read_pcm(base / (k + ".flac"))
+    loop = read_pcm(base / "loop" / (k + ".flac"))
     with sf.SoundFile(path, "w", samplerate=RATE, channels=2, subtype="PCM_24") as out:
-        if target:
-            chunk(out, np.pad(x[:lead], ((target - lead, 0), (0, 0))), 0)
-        for j in range(laps):
-            chunk(out, x[lead : lead + s.cycle()], target + j * s.cycle())
-        if s.tail_frames():
-            out.write(x[lead + s.cycle() :])
+        for block in click_chunks(chain(s, first, loop, laps, video), schedule):
+            out.write(pcm_block(block))
     return schedule
