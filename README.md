@@ -20,6 +20,7 @@ python -m pip install -r "$S/requirements.txt"
 python "$S/scripts/scoreflow.py" doctor
 python -m unittest discover -s "$S/tests" -v
 python "$S/scripts/scoreflow.py" build "$S/examples/mini" --out "$W/study" --video all --laps 1,2 --width 960 --fps 24 --mp3
+python "$S/scripts/scoreflow.py" parts "$W/study" --laps 2 --out "$W/parts"
 python "$S/scripts/scoreflow.py" check "$W/study" --rebuild
 python "$S/scripts/scoreflow.py" pack "$W/study" "$W/study.zip"
 python "$S/scripts/scoreflow.py" pack "$W/study" "$W/practice.zip" --layout practice
@@ -39,7 +40,8 @@ node "$S/tests/player.mjs" "$W/study"
 | `references/transcribe.md` | 取得、反復検出、声部分析、小節別比較 |
 | `references/effects.md` | エフェクト検出、再演と差が続く区間、変化量の照合、楽器別の設定 |
 | `references/voices.md` | 独立音源、モデル利用、歌詞の推定 |
-| [音質の検査](references/listening.md) | 周波数別の比較、A/B試聴、残響、クリップ、別プロセスでの再生成 |
+| [音質の検査](references/listening.md) | 原曲からの試聴、両方向の振幅差、モノ合成、A/B、別プロセスでの再生成 |
+| [分奏の点検](references/parts.md) | 全小節の担当と実音の照合、合奏を保つ分担変更と検算 |
 | [演奏画面](references/screen.md) | 音量計、先読み、反復、縦横の配置、音声を保った画面変更 |
 | [出力と検査](references/delivery.md) | 標準版と日本語の練習用ZIP、シークと検証、既知の制約 |
 | `examples/mini` | 曲の入力例。外部音源は不要 |

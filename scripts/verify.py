@@ -11,6 +11,25 @@ import struct, subprocess
 import numpy as np, soundfile as sf
 
 
+def inspect_pdf(s, doc, laps, legacy=False):
+    import pymupdf as fitz
+    import re
+
+    check(len(doc) > 0 and all(page.get_contents() for page in doc), "empty PDF")
+    if legacy:
+        return
+    # Exclude the running header: a pass count alone does not tell the player where to return.
+    text = "".join(
+        "".join(page.get_text(clip=fitz.Rect(0, 54, page.rect.width, page.rect.height - 44)).split())
+        for page in doc
+    )
+    if laps > 1:
+        check(f"Play{laps}x" in text and f"Tom.{s.repeat_from}/{laps}.Fine" in text,
+              f"missing printed repeat directions: {Path(doc.name).name}")
+    else:
+        check(not re.search(r"Play\d+x|Tom\.\d+/\d+\.Fine", text), "unexpected printed repeat directions")
+
+
 def inspect_xml(s, path, keys, repeat, legacy=False):
     root = ET.parse(path).getroot()
     pts = root.findall("part")
@@ -519,7 +538,7 @@ def validate(s, folder, decode=True, writing=False):
                 import pymupdf as fitz
 
                 with fitz.open(f.with_suffix(".pdf")) as doc:
-                    check(len(doc) > 0 and all(len(page.get_contents()) > 0 for page in doc), "empty PDF")
+                    inspect_pdf(s, doc, laps, legacy)
                     summary["pdf_pages"][name + "/" + k] = len(doc)
     base = p / "master"
     total = s.lead(False) + s.cycle() + s.tail_frames()

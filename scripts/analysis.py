@@ -119,25 +119,37 @@ def ingest(root, src):
     return result
 
 
-def excerpt(root, start=0.0, duration=None, stem="reference", mono=True):
-    check("/" not in stem and "\\" not in stem and stem not in (".", ".."), "invalid analysis stem")
+def analysis_file(root, stem="reference"):
+    check("/" not in stem and "\\" not in stem and stem not in ("", ".", ".."), "invalid analysis stem")
     file = Path(root) / "analysis" / (stem + ".flac")
+    if stem == "reference" and not file.exists():
+        file = file.with_name("reference48.flac")
+    check(file.is_file(), f"missing analysis stem {stem}; check ingest or the chosen --stem")
+    return file
+
+
+def excerpt(root, start=0.0, duration=None, stem="reference", mono=True):
+    file = analysis_file(root, stem)
     with sf.SoundFile(file) as h:
-        check(h.samplerate == SR, "analysis stems must start at source time zero and use 24000 Hz")
+        check(h.samplerate == SR or stem == "reference" and h.samplerate == 2 * SR,
+              "use a 24 kHz analysis stem or the original 48 kHz reference")
+        factor = h.samplerate // SR
+        frames = (h.frames + factor - 1) // factor
         beg = round(start * SR)
-        n = h.frames - beg if duration is None else round(duration * SR)
-        check(
-            0 < n and beg + n <= h.frames + 2 and beg < h.frames and max(0, beg) < beg + n,
-            "reference interval falls outside file",
-        )
-        h.seek(max(beg, 0))
-        y = h.read(n + min(0, beg), dtype="float32", always_2d=True)
-        if beg < 0:
-            y = np.pad(y, ((-beg, 0), (0, 0)))
-        y = y[:n]
-        if len(y) < n:
-            y = np.pad(y, ((0, n - len(y)), (0, 0)))
-    return y.mean(axis=1) if mono else y
+        n = frames - beg if duration is None else round(duration * SR)
+        check(0 < n and beg + n <= frames + 2 and beg < frames and max(0, beg) < beg + n,
+              "reference interval falls outside file")
+        # Include filter context on both sides. Keep the same 24 kHz phase at every cut.
+        pad = 32 if factor > 1 else 0
+        left, right = max(beg - pad, 0), min(frames, beg + n + pad)
+        h.seek(left * factor)
+        y = h.read((right - left) * factor, dtype="float32", always_2d=True)
+        if factor > 1:
+            y = ss.resample_poly(y, 1, factor, axis=0)
+        out = np.zeros((n, h.channels), dtype="float32")
+        a, b = max(beg, 0), min(beg + n, frames)
+        out[a - beg : b - beg] = y[a - left : b - left]
+    return out.mean(axis=1) if mono else out
 
 
 def onset(x):
@@ -163,7 +175,7 @@ def autocorr(d):
 
 
 def survey(root, hint=None, limit=720):
-    y = excerpt(root, duration=min(limit, sf.info(Path(root) / "analysis/reference.flac").duration))
+    y = excerpt(root, duration=min(limit, sf.info(analysis_file(root)).duration))
     f = onset(y)
     check(f.max() > 1.0e-6, "no attacks detected")
     c = autocorr(f)
@@ -486,6 +498,7 @@ def inspect(root, mix=None):
         "bars": s.n,
         "pickup": bool(s.pick),
         "reviewed_rows": len(results),
+        "passes_reviewed": 1,
         "detected_attacks": len(details),
         "file": "analysis/bar-review.csv",
     }
@@ -502,7 +515,7 @@ def trace(root, tid, stem, channel="mid", tag=None):
         check(re.fullmatch(r"[A-Za-z0-9_-]{1,40}", tag), "invalid trace tag")
     label = tid + ("-" + tag if tag else "" if channel == "mid" else "-" + channel)
     part = s.parts[tid]
-    recording_duration = sf.info(s.root / "analysis" / (stem + ".flac")).duration
+    recording_duration = sf.info(analysis_file(s.root, stem)).duration
     check(part, "empty track")
     check(all(i.b <= j.a for i, j in zip(part, part[1:])), "use one monophonic track per voice")
     out = []

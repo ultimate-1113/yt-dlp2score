@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>原曲と聴き比べ</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:dark;background:#0c1c26;color:#f1fbfc;font:16px/1.6 system-ui,sans-serif}
+main{max-width:700px;margin:5vh auto;padding:0 clamp(14px,4vw,30px)}
+h1{font-size:clamp(22px,5vw,32px);margin:.5em 0}small,output{color:#82e4c9}
+section{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:14px 0}
+button,select{font:inherit;color:inherit;background:#152f40;border:1px solid #4d6a7c;border-radius:10px;min-width:0;width:100%;padding:12px;cursor:pointer}
+button[aria-pressed=true]{background:#82e4c9;border-color:#82e4c9;color:#0c1c26;font-weight:700}
+button:disabled,select:disabled{opacity:.45;cursor:default}
+input{width:100%;accent-color:#82e4c9;margin:15px 0}output{display:block;font-variant-numeric:tabular-nums}
+p,label{color:#c5d6e1;font-size:14px}#notice{color:#fbd27a;border-top:1px solid #3a5565;padding-top:16px}
+</style>
+<body><main>
+<small>原曲と再演　/　同じ位置で比較</small>
+<h1 id="title"></h1>
+<section>
+  <label>再演のパート<select id="part"></select></label>
+  <label>聴き方<select id="channel"><option>ステレオ</option><option>モノ</option><option>左</option><option>右</option><option>左右差</option></select></label>
+</section>
+<section>
+  <button id="source">原曲の合奏</button><button id="mix">再演の合奏</button>
+  <button id="solo">再演の単独</button><button id="minus">このパートを抜く</button>
+</section>
+<div id="label" aria-live="polite" style="overflow-wrap:anywhere;text-wrap:balance;font-size:14px"></div>
+<output id="place"></output>
+<input id="seek" type="range" min="0" step="0.001" value="0" aria-label="区間内の再生位置">
+<output id="clock"></output>
+<section><button id="play">再生</button><button id="reset">小節頭に戻る</button></section>
+<p id="status" role="status"></p>
+<p id="notice">原曲の抜粋を含む手元の確認用です。演奏の配布物には含めません。</p>
+</main>
+<script>
+'use strict'
+const cfg=/*DATA*/
+const $=id=>document.getElementById(id)
+const duration=cfg.frames/cfg.rate, buttons=['source','mix','solo','minus']
+const part=$('part'), channel=$('channel'), play=$('play'), seek=$('seek')
+const available=cfg.parts.length>0
+$('title').textContent=cfg.lap+'周目　'+cfg.mark+'　第'+cfg.bars+'小節'
+for (const name of available ? cfg.parts : ['合奏のみ']) part.add(new Option(name))
+part.disabled=$('solo').disabled=$('minus').disabled=!available
+seek.max=duration
+$('status').textContent='区間を繰り返します。再演は全体で '+cfg.gain_db.toFixed(2)+' dB、全音源共通の補正は '+
+  (20*Math.log10(cfg.common_pad)).toFixed(2)+' dB。単独の音量比も保ちます。'
+let ctx, sounds, nodes=[], matrix=[], active=0, running=false, offset=0, started=0, animation=0, dragging=false
+function set(gain,target){
+  const t=ctx.currentTime
+  gain.cancelScheduledValues(t)
+  gain.setValueAtTime(gain.value,t)
+  gain.linearRampToValueAtTime(target,t+.012)
+}
+function choose(i){
+  active=i
+  $('label').textContent=available ? '対象　'+cfg.parts[part.selectedIndex] : ''
+  buttons.forEach((name,j)=>$(name).setAttribute('aria-pressed',String(j===i)))
+  nodes.forEach(({gain},j)=>{
+    const selected=j===2+part.selectedIndex
+    const value=i===3 ? (j===1 ? 1 : selected ? -1 : 0) : Number(i===2 ? selected : j===i)
+    set(gain.gain,value)
+  })
+}
+function route(){
+  const gains=[[1,0,0,1],[.5,.5,.5,.5],[1,0,1,0],[0,1,0,1],[.5,-.5,.5,-.5]][channel.selectedIndex]
+  matrix.forEach((node,i)=>set(node.gain,gains[i]))
+}
+function position(){
+  return running ? (offset+Math.max(0,ctx.currentTime-started))%duration : offset
+}
+function draw(){
+  const t=position()
+  if(!dragging)seek.value=t
+  const w=cfg.spans.filter(w=>w[0]<=t*cfg.rate).pop()
+  $('place').textContent=w[1]+'周目　'+w[3]+'　'+(w[2]==='pad'?'余白':w[2]==='tail'?'余韻':w[2]===0?'弱起':'第'+w[2]+'小節')
+  $('clock').textContent='原曲 '+(cfg.source_start/cfg.rate+t).toFixed(3)+' 秒　再演 '+(cfg.mix_start/cfg.rate+t).toFixed(3)+' 秒'
+  if(running)animation=requestAnimationFrame(draw)
+}
+function stop(){
+  cancelAnimationFrame(animation)
+  offset=position(); running=false
+  for(const {source,gain} of nodes){ source.stop(); source.disconnect(); gain.disconnect() }
+  nodes=[]; play.textContent='再生'
+}
+function start(){
+  nodes=sounds.map(b=>{
+    const source=ctx.createBufferSource(), gain=ctx.createGain()
+    source.buffer=b; source.loop=true; gain.gain.value=0
+    source.connect(gain).connect(split)
+    return {source,gain}
+  })
+  choose(active)
+  started=ctx.currentTime+.015
+  for(const node of nodes)node.source.start(started,offset)
+  running=true; play.textContent='一時停止'; draw()
+}
+function move(t){
+  const run=running
+  stop()
+  offset=Math.min(t,duration-1/cfg.rate)
+  if(run)start(); else draw()
+}
+let split
+play.onclick=async()=>{
+  if(running){ stop(); draw(); return }
+  play.disabled=true
+  try{
+    if(!ctx){
+      ctx=new AudioContext({sampleRate:cfg.rate})
+      split=ctx.createChannelSplitter(2)
+      const join=ctx.createChannelMerger(2)
+      join.connect(ctx.destination)
+      for(let i=0;i<4;i++){
+        const node=ctx.createGain()
+        node.gain.value=0
+        split.connect(node,i%2)
+        node.connect(join,0,Math.floor(i/2))
+        matrix.push(node)
+      }
+      route()
+    }
+    await ctx.resume()
+    sounds??=await Promise.all(cfg.clips.map(v=>ctx.decodeAudioData(Uint8Array.from(atob(v),c=>c.charCodeAt(0)).buffer)))
+    if(sounds.some(b=>b.length!==cfg.frames||b.numberOfChannels!==2))throw Error('length')
+    start()
+  }catch(error){$('status').textContent='音声の読み込みに失敗しました。48 kHzのFLACを再生できるブラウザーで確認してください。'}
+  finally{play.disabled=false}
+}
+buttons.forEach((id,i)=>$(id).onclick=()=>choose(i))
+channel.onchange=route
+part.onchange=()=>choose(active)
+$('reset').onclick=()=>move(cfg.cue/cfg.rate)
+seek.oninput=()=>{dragging=true}
+seek.onchange=()=>{dragging=false;move(+seek.value)}
+choose(0); draw()
+</script></body></html>

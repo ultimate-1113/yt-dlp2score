@@ -11,6 +11,7 @@ import soundfile as sf
 from scipy import fft, signal
 from scipy.optimize import linear_sum_assignment
 
+from residuals import Detail, MASS, mass
 from song import RATE, Song, check, bounded, load, save, table, sha
 
 EDGES = [20, 60, 120, 250, 500, 1000, 2000, 4000, 8000, 12000, 16000, 20000]
@@ -118,6 +119,8 @@ def measure(
     window=8192,
     tag="spectrum",
     per_bar_hz=False,
+    mix_downbeat_s=None,
+    detail=False,
 ):
     s = Song(project, notes=False)
     check(1 <= laps <= 100, "laps must be 1–100")
@@ -133,6 +136,7 @@ def measure(
     source = root / "reference48.flac"
     if not source.exists():
         source = root / "reference.flac"
+    check(source.is_file(), "missing reference, run ingest or supply the analysis recording")
     rate = sf.info(source).samplerate
     origin = load(root / "origin.json") if (root / "origin.json").is_file() else {}
     high = min(20000, rate // 2, (origin.get("input_hz") or rate) // 2)
@@ -140,14 +144,18 @@ def measure(
     check(Path(mix).resolve() != source.resolve(), "pass the clean stereo performance for --mix")
     folder = root / tag
     check(not folder.is_symlink(), "use a local report directory")
-    folder.mkdir(exist_ok=True)
+    has_details = any((folder / name).exists() for name in ("windows.csv", "runs.csv", "cues.csv"))
+    check(not folder.exists() or not (detail or has_details), "choose a fresh --tag for detailed scans")
     shift = round(RATE * bounded(offset_ms, -30000, 30000, "offset_ms outside range") / 1000)
     ref = Reader(source, round(s.ref0 * RATE) + shift, True)
-    gen = Reader(mix, s.lead(False))
+    downbeat = s.lead(False) if mix_downbeat_s is None else round(
+        RATE * bounded(mix_downbeat_s, 0, 86400, "invalid mix downbeat")
+    )
+    gen = Reader(mix, downbeat)
     start = s.sample(-s.pick)
     end = s.body_frames(laps)
     check(
-        ref.length >= end - 2 and gen.length >= end - 2 and ref.offset + start >= -2,
+        ref.length >= end - 2 and gen.length >= end - 2 and min(ref.offset, gen.offset) + start >= -2,
         "recording or clean mix too short. Check source_downbeat_s, offset_ms and laps",
     )
     if gain_db is None:
@@ -167,6 +175,9 @@ def measure(
     win *= 2 / win.sum()
     hz = fft.rfftfreq(window, 1 / RATE)
     take = np.flatnonzero((hz >= 20) & (hz < high))
+    check(len(take) >= 2, "insufficient frequency bins")
+    folder.mkdir(exist_ok=not detail)
+    scan = Detail(folder, hz[take], ref.offset, gen.offset) if detail else None
     cuts = [f for f in EDGES if f < high] + [high]
     indexes = np.searchsorted(hz[take], cuts)
     scopes = defaultdict(lambda: np.zeros((len(take), 6), "d"))
@@ -189,6 +200,8 @@ def measure(
                 centers = np.array([(z - a) // 2])
             x = ref.get(a - h, z + h)
             y = gen.get(a - h, z + h) * gain
+            if scan:
+                scan.levels(lap, b, a, x[h:-h], y[h:-h])
             level_x, level_y = levels(x[h:-h]), levels(y[h:-h])
             delta = level_y - level_x
             active = np.maximum(level_x, level_y) > -65
@@ -198,7 +211,9 @@ def measure(
             for j in range(0, len(centers), 64):
                 ix = centers[j : j + 64]
                 one, two = fft_frames(x, ix, win), fft_frames(y, ix, win)
-                for first, last in zip(one, two):
+                for center, first, last in zip(ix, one, two):
+                    if scan:
+                        scan.peaks(lap, b, a + center, first[take], last[take])
                     counts += peak_pairs(peaks(first, hz, high), peaks(last, hz, high), hz[1])
                 accum += similarity(one[:, take], two[:, take]).sum(0, dtype="d")
             key = max((i for i in s.sections if i <= b), default=0)
@@ -231,25 +246,27 @@ def measure(
                     b,
                     s.section_mark(b),
                     round((a + ref.offset) / RATE, 6),
-                    round((a + s.lead(False)) / RATE, 6),
+                    round((a + gen.offset) / RATE, 6),
                     round((a + s.lead(True)) / RATE, 6),
                     len(centers),
                     *stats(accum.sum(axis=0)),
                     percentage(2 * counts[2], sum(counts[:2])),
                     round(float(mae.mean()), 4) if len(mae) else None,
+                    *mass(accum.sum(axis=0)),
                 ]
             )
             for i, (low, upper) in enumerate(zip(cuts, cuts[1:])):
-                band_rows.append(
-                    [lap, b, low, upper, *stats(accum[indexes[i] : indexes[i + 1]].sum(axis=0))]
-                )
-    names = [*COLUMNS, "peak_f1_pct", "rms_mae_db"]
+                totals = accum[indexes[i] : indexes[i + 1]].sum(axis=0)
+                band_rows.append([lap, b, low, upper, *stats(totals), *mass(totals)])
+    if scan:
+        scan.finish()
+    names = [*COLUMNS, "peak_f1_pct", "rms_mae_db", *MASS]
     table(
         folder / "bars.csv",
         ["pass", "bar", "mark", "source_s", "clean_s", "video_s", "windows", *names],
         bar_rows,
     )
-    table(folder / "bands.csv", ["pass", "bar", "from_hz", "until_hz", *COLUMNS], band_rows)
+    table(folder / "bands.csv", ["pass", "bar", "from_hz", "until_hz", *COLUMNS, *MASS], band_rows)
     summary = {}
     for area, accum in scopes.items():
         if area in ("all", "focus"):
@@ -266,6 +283,7 @@ def measure(
                     *stats(accum.sum(axis=0)),
                     percentage(2 * r, p + q),
                     round(float(np.mean(errors[area])), 4) if errors[area] else None,
+                    *mass(accum.sum(axis=0)),
                 ],
             )
         )
@@ -278,6 +296,9 @@ def measure(
         bins=len(take),
         source_rate=rate,
         source_downbeat_samples=ref.offset,
+        mix_downbeat_samples=gen.offset,
+        score_sha256=sha(s.root / "song.json"),
+        detail=detail,
         offset_samples=shift,
         gain_db=gain_db,
         focus=focus,

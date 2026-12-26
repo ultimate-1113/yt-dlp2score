@@ -129,6 +129,29 @@ class SmallTests(unittest.TestCase):
         self.assertFalse(gated[end : end + 2400].any())
         self.assertFalse(free[-1].any())
 
+    def test_pdf_has_return_in_score_even_if_top_part_rests(self):
+        import pymupdf
+        from notation import pdf
+        from verify import inspect_pdf
+
+        cfg = self.s.cfg
+        cfg["meters"].append("4/4*20")
+        save(self.p / "song.json", cfg)
+        s = Song(self.p)
+        score = self.base / "ensemble.musicxml"
+        printed = score.with_suffix(".pdf")
+        xml(s, list(s.tracks), score, 3)
+        pdf(s, list(s.tracks), score, printed, 3)
+        with pymupdf.open(printed) as doc:
+            inspect_pdf(s, doc, 3)
+            self.assertTrue(doc[-1].search_for("Fine"))
+            # The heading still says "x 3". Removing the direction itself must fail read-back.
+            page = doc[-1]
+            page.add_redact_annot(page.search_for("Fine")[0])
+            page.apply_redactions()
+            with self.assertRaisesRegex(ValueError, "missing printed"):
+                inspect_pdf(s, doc, 3)
+
     def test_voice_controls_in_monophonic_trace(self):
         (self.p / "analysis").mkdir()
         s = self.s
@@ -296,6 +319,21 @@ class ReleaseTests(unittest.TestCase):
             np.testing.assert_array_equal(
                 parts[k][cut : cut + s.tail_frames()], first[cut:] + new[: s.tail_frames()]
             )
+
+    def test_parts_include_real_return_and_carry(self):
+        out = self.base / "part-review"
+        summary = command("parts", self.folder, "--laps", 2, "--out", out)
+        self.assertTrue(summary["passed"])
+        self.assertEqual(summary["events"], len(self.s.times(2)))
+        self.assertEqual(summary["cells"], (1 + 1 + 4 + 2 + 1) * 3)
+        cells = [row for row in rows(out / "cells.csv") if row["part"] == "reed"]
+        self.assertEqual([row["bar"] for row in cells], ["pad", "0", "1", "2", "3", "4", "3", "4", "tail"])
+        self.assertEqual(cells[3]["held_ids"], "r5")
+        self.assertTrue(all(a["stop"] == b["start"] for a, b in zip(cells, cells[1:])))
+        self.assertEqual(int(cells[-1]["stop"]), summary["frames"])
+        ids = {(e["pass"], e["id"]) for e in rows(out / "events.csv")}
+        self.assertNotIn(("2", "r0"), ids)
+        self.assertNotIn(("2", "r1"), ids)
 
     def test_independent_rebuild(self):
         result = command("check", self.folder, "--rebuild")

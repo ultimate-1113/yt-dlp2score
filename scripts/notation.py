@@ -424,7 +424,7 @@ def direction_spacing(svg):
     )
 
 
-def pages(file, width=2100, height=2970, screen=None):
+def pages(file, width=2100, height=2970, screen=None, keep_staves=False):
     import verovio
 
     tk = verovio.toolkit()
@@ -444,6 +444,9 @@ def pages(file, width=2100, height=2970, screen=None):
             "xmlIdSeed": 7,
             "spacingStaff": 9,
             "spacingSystem": 10,
+            # The top staff may rest through the final return direction.
+            "condenseNotLastSystem": True,
+            "condense": "none" if screen or keep_staves else "auto",
             "mnumInterval": 1,
         }
     )
@@ -494,7 +497,9 @@ def pdf(s, keys, file, out, repeat=False):
     title = (
         s.title if Path(file).stem == "ensemble" else s.title + " / " + s.labels.get(Path(file).stem, "")
     )
-    for n, svg in enumerate(pages(file), 1):
+    # A repeat can also begin on a silent staff in the middle of a multi-page score.
+    keep = bool(repeat and s.repeat_from > 1 and len(keys) > 1)
+    for n, svg in enumerate(pages(file, keep_staves=keep), 1):
         page = doc.new_page(width=595.28, height=841.89)
         content = cairosvg.svg2pdf(bytestring=svg.encode())
         vec = fitz.open(stream=content, filetype="pdf")

@@ -26,6 +26,13 @@ def parser():
     c.add_argument("--limit", type=float, default=720)
     c = cmd("review", "measure every bar and suggest missed attacks")
     c.add_argument("--mix", type=Path, help="master/ensemble.flac")
+    c = sub.add_parser("parts", help="audit every part, bar and lap, optionally lock an approved mix")
+    c.add_argument("performance", type=Path, help="release folder or performance manifest (.json)")
+    c.add_argument("--laps", type=int, help="release pass count (default 1), inferred for manifests")
+    c.add_argument("--against", type=Path, help="approved release or manifest to compare sample by sample")
+    c.add_argument("--allow", type=Path, help="limit changes to CSV part,start,stop[,channel] in clean frames")
+    c.add_argument("--floor-db", type=float, default=-65, help="activity floor for worst mono fold only")
+    c.add_argument("--out", required=True, type=Path, help="new report folder outside the release")
     c = cmd("spectrum", "compare a clean performance with the recording at matched times and frequencies")
     c.add_argument("--mix", required=True, type=Path)
     c.add_argument("--laps", type=int, default=1)
@@ -39,6 +46,8 @@ def parser():
         "--gain-db", type=float, help="one fixed gain across the whole comparison (default RMS match)"
     )
     c.add_argument("--offset-ms", type=float, default=0.0, help="add to the source downbeat")
+    c.add_argument("--mix-downbeat-s", type=float, help="first downbeat in a differently padded clean mix")
+    c.add_argument("--detail", action="store_true", help="also scan excess, shortage and stereo across rests")
     c.add_argument("--window", default=8192, type=int)
     c.add_argument("--tag", default="spectrum", help="report folder in analysis/")
     c = cmd("effects", "find sweeps, level changes, stereo motion, delay, tails, modulation and confounds")
@@ -81,6 +90,14 @@ def parser():
     c.add_argument("--margin-ms", type=float, default=300, help="extra context at the beginning and end")
     for side in ("left", "right"):
         c.add_argument("--" + side, choices=("final", "dry", "direct", "return"), default="final")
+    c = sub.add_parser("compare-source", help="private listening page with a recording excerpt in analysis/")
+    c.add_argument("performance", type=Path, help="release folder or performance manifest (.json)")
+    c.add_argument("--report", required=True, type=Path, help="analysis/<spectrum tag>/summary.json")
+    c.add_argument("--bars", required=True, help="printed bar or range, e.g. 9-12")
+    c.add_argument("--part", default="ensemble", help="all or comma-separated tracks/groups for solo and omit")
+    c.add_argument("--lap", default=1, type=int, help="pass number in the measured mix")
+    c.add_argument("--margin-ms", default=300, type=float, help="context on each side, 0–3000 ms")
+    c.add_argument("--name", default="listen", help="new .html basename in the report directory")
     c = sub.add_parser("rescreen", help="redraw a release movie and copy its approved AAC bitstream")
     c.add_argument("folder", type=Path)
     c.add_argument("movie", help="relative path from release, e.g. 2x/video/ensemble.mp4")
@@ -116,6 +133,10 @@ def run(a):
             "tools": {t: shutil.which(t) for t in ("yt-dlp", "ffmpeg", "ffprobe", "fc-match")},
             "fluid": ctypes.util.find_library("fluidsynth"),
         }
+    if a.cmd == "parts":
+        from parts import audit
+
+        return audit(a)
     if a.cmd == "spectrum":
         from spectrum import measure
 
@@ -126,6 +147,8 @@ def run(a):
             bars=a.bars,
             gain_db=a.gain_db,
             offset_ms=a.offset_ms,
+            mix_downbeat_s=a.mix_downbeat_s,
+            detail=a.detail,
             window=a.window,
             tag=a.tag,
             per_bar_hz=a.per_bar_hz,
@@ -153,6 +176,10 @@ def run(a):
         return {**s.summary(), "curves": {k: len(control_map(s, k)) for k in s.tracks}}
     if a.cmd == "audition":
         from audition import compare
+
+        return compare(a)
+    if a.cmd == "compare-source":
+        from source_listen import compare
 
         return compare(a)
     if a.cmd == "rescreen":
